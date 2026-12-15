@@ -15,13 +15,15 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 
 1. Copy this folder's `mod` to the root of your M.I.B. SD card (it replaces `mod/custom.sh`
    and `mod/command.sh`; copy the CarPlay installer again before installing the mod later).
-2. Park, ignition on. Start the stock navigation with a route and show the map on the
-   cluster. Open the Green Engineering Menu → **m.i.b. → Advanced Settings → Run Custom
+2. Park, ignition on. Start the stock navigation **without** a route and show the map on
+   the cluster. Open the Green Engineering Menu → **m.i.b. → Advanced Settings → Run Custom
    Script** (**Run individual script** on M.I.B. V3.7.1 and older). Wait for `DONE`
-   (about 20–30 s).
-3. Connect the iPhone by USB, open Apple Maps or Google Maps with a route, run the script again.
-4. Send the `cluster_dump` folder from the card (`001`, `002`, ...). `sloginfo.txt` may
-   contain your phone's name: look through it before posting it publicly.
+   (about 1–2 min: the run ends with a short time series).
+3. Start a route in the stock navigation, keep the map and the next maneuver on the
+   cluster, run the script again.
+4. Connect the iPhone by USB, open Apple Maps or Google Maps with a route, run the script again.
+5. Send the `cluster_dump` folder from the card (`001`, `002`, ...). `sloginfo.txt` and
+   `sloginfo_rcc.txt` may contain your phone's name: look through them before posting publicly.
 
 ## What is saved
 
@@ -31,8 +33,13 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 | `dmdt_gs.txt`, `dmdt_gd.txt`, `dmdt_gc.txt` | displays and resolutions, displayables, contexts |
 | `screen_0.png`, `screen_1.png`, `screen_4.png` | what the DisplayManager draws for the centre screen and the cluster |
 | `cluster_coding.txt`, `hmi_ls.txt` | cluster coding and the map flag files |
-| `pidin_*.txt`, `ves_*.txt`, `mlb_ls.txt`, `sloginfo.txt` | processes, video encoder, MOST channels, system log |
-| `files/` | version files, display, video encoder and DIO configs |
+| `videoovermost_gate.txt` | the persistence value `videoovermost.sh` checks before streaming |
+| `e2p_train.txt`, `e2p_mu.txt` | firmware train and MU version (EEPROM, ASCII bytes) |
+| `pidin_*.txt`, `ves_*.txt`, `mlb_ls.txt` | processes, video encoder, MOST channels |
+| `sloginfo.txt`, `sloginfo_rcc.txt` | system log of the MMX and of the RCC (MOST stack) |
+| `nav_find.txt` | where `komoviewstyle.conf`, `mapprefs.xml`, graphics and cluster-coding files live |
+| `files/` | version files, display, video encoder, DIO and navigation cluster configs |
+| `series/` | 4 samples 5 s apart: `dmdt gs`, video encoder CPU time, cluster screenshots |
 
 ---
 
@@ -45,10 +52,13 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 
 1. Скопируйте папку `mod` отсюда в корень SD-карты с M.I.B. (`mod/custom.sh` и
    `mod/command.sh` заменятся; перед установкой мода скопируйте установщик заново).
-2. Машина стоит, зажигание включено. Запустите штатную навигацию с маршрутом, выведите
+2. Машина стоит, зажигание включено. Запустите штатную навигацию **без** маршрута, выведите
    карту на приборку. Инженерное меню → **m.i.b. → Advanced Settings → Run Custom Script**
-   (в M.I.B. V3.7.1 и старше — **Run individual script**). Дождитесь `DONE` (20–30 с).
-3. Подключите iPhone по USB, откройте Apple Maps или Google Maps с маршрутом и запустите
+   (в M.I.B. V3.7.1 и старше — **Run individual script**). Дождитесь `DONE` (1–2 мин:
+   в конце снимается короткая серия во времени).
+3. Задайте маршрут в штатной навигации, чтобы на приборке были карта и следующий манёвр,
+   запустите скрипт ещё раз.
+4. Подключите iPhone по USB, откройте Apple Maps или Google Maps с маршрутом и запустите
    скрипт ещё раз.
-4. Пришлите папку `cluster_dump` с карты (`001`, `002`, ...). В `sloginfo.txt` может быть
-   имя телефона — просмотрите его перед публичной отправкой.
+5. Пришлите папку `cluster_dump` с карты (`001`, `002`, ...). В `sloginfo.txt` и
+   `sloginfo_rcc.txt` может быть имя телефона — просмотрите их перед публичной отправкой.

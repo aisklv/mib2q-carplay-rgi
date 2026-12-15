@@ -13,8 +13,11 @@
 # Every command has a time limit, so a hung debug query cannot hold the script.
 #
 # Each run writes <card>/cluster_dump/NNN/ (001, 002, ...).  Run it in these situations:
-#   1. stock navigation with a route, the cluster showing the map
-#   2. CarPlay (USB) connected and a CarPlay map app open on the centre screen
+#   1. stock navigation without a route, the cluster showing the map (baseline)
+#   2. stock navigation with a route, the cluster showing the map and the next maneuver
+#   3. CarPlay (USB) connected and a CarPlay map app open on the centre screen
+# Each run also takes a short time series (DM context, encoder CPU time, cluster
+# screenshots) because the cluster picture changes with the maneuver.
 # Copyright (c) 2026 LuKa (@LuKa_dev)
 set -u
 PATH=/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin:/mnt/app/armle/sbin:/mnt/app/armle/usr/sbin
@@ -36,6 +39,8 @@ DMDT=${CD_DMDT:-/eso/bin/apps/dmdt}
 PREADER=${CD_PREADER:-/eso/bin/dumb_persistence_reader}
 [ -x "$PREADER" ] || PREADER=$ROOTFS/mnt/app/eso/bin/dumb_persistence_reader
 LIMIT=${CD_LIMIT:-15}                   # seconds per command
+SAMPLES=${CD_SAMPLES:-4}                # time series: how many samples
+INTERVAL=${CD_INTERVAL:-5}              # time series: seconds between samples
 CARD=${D%/mod}                          # this script sits in <card>/mod/
 
 # The card may be mounted read-only: remount the mount point that holds it.
@@ -48,6 +53,8 @@ if ! can_write "$CARD"; then
     done
 fi
 can_write "$CARD" || { echo "FAILED: card at $CARD is not writable"; exit 1; }
+# M.I.B. ships its own reader on the card; use it when the unit's is not where expected.
+[ -x "$PREADER" ] || PREADER=$CARD/apps/sbin/dumb_persistence_reader
 
 BASE=$CARD/cluster_dump
 mkdir -p "$BASE" || { echo "FAILED mkdir $BASE"; exit 1; }
@@ -111,22 +118,28 @@ run dmdt_gs.txt "$DMDT" gs
 run dmdt_gd.txt "$DMDT" gd
 run dmdt_gc.txt "$DMDT" gc
 
-# ---- screenshots of each display the DM may have (0 = centre, 1/4 = cluster) ----
-for id in 0 1 4; do
-    png=$TMPD/cluster_dump_ts_$id.png
+# shot <display_id> <png name> <log name>: DM screenshot of one display into $OUT (read-only)
+shot() {
+    png=$TMPD/cluster_dump_ts_$1.png
     rm -f "$png"
-    run "dmdt_ts_$id.txt" "$DMDT" ts "$id" "$png"
+    run "$3.txt" "$DMDT" ts "$1" "$png"
     t=0
     while [ "$stopped" = 0 ] && [ ! -s "$png" ] && [ "$t" -lt 3 ]; do sleep 1; t=$((t+1)); done   # the DM writes it async
     if [ -s "$png" ]; then
-        cp "$png" "$OUT/screen_$id.png" 2>/dev/null
-        echo "saved screen_$id.png" >> "$OUT/dmdt_ts_$id.txt"
+        cp "$png" "$OUT/$2.png" 2>/dev/null
+        echo "saved $2.png" >> "$OUT/$3.txt"
     fi
     rm -f "$png"
+}
+
+# ---- screenshots of each display the DM may have (0 = centre, 1/4 = cluster) ----
+for id in 0 1 4; do
+    shot "$id" "screen_$id" "dmdt_ts_$id"
 done
 
 # ---- cluster coding and the processes that feed the cluster ----
 run cluster_coding.txt "$PREADER" 0 3221356656
+run videoovermost_gate.txt "$PREADER" -O 412 -L 1 28442848 100   # videoovermost.sh reads this
 run hmi_ls.txt ls -la "$HMI"
 run mlb_ls.txt ls -la /dev/mlb
 run pidin_ar.txt pidin ar
@@ -134,11 +147,17 @@ run pidin_info.txt pidin info
 run ves_args.txt pidin -p videoencoderservice arguments
 run ves_mem.txt pidin -p videoencoderservice mem
 run sloginfo.txt sloginfo
+run sloginfo_rcc.txt on -f rcc sloginfo                 # the MOST stack runs on the RCC
 run tmp_ls.txt ls -la "$TMPD/"
+
+# ---- firmware identity: train (ASCII bytes) and the RCC version list ----
+run e2p_train.txt on -f rcc /usr/apps/modifyE2P r 3A0 19
+run e2p_mu.txt on -f rcc /usr/apps/modifyE2P r 3B9 4
 
 mkdir "$OUT/files"
 copy /mnt/app/eso/hmi/version.properties \
      /mnt/app/eso/hmi/TTVersion.properties \
+     /net/rcc/dev/shmem/version.txt \
      /mnt/system/etc/eso/production/displaymanager.json \
      /mnt/system/etc/eso/presets/displaymanager.json \
      /mnt/system/etc/eso/production/videoencoderservice.json \
@@ -146,6 +165,35 @@ copy /mnt/app/eso/hmi/version.properties \
      /mnt/system/etc/eso/production/videoovermost.json \
      /mnt/system/etc/eso/production/dio_manager.json
 
+# ---- navigation's cluster renderer configs (widget size per KOMO view style), the
+#      display/graphics configs and the stock cluster-coding scripts: found, not guessed ----
+L0=$LIMIT; LIMIT=60                     # a walk of the navigation tree takes a while
+run nav_find.txt find "$ROOTFS/mnt/app/navigation" "$ROOTFS/mnt/app/eso" "$ROOTFS/mnt/system/etc" \
+    -name komoviewstyle.conf -o -name mapprefs.xml -o -name 'graphics*.conf' \
+    -o -name 'clusterCoding*' -o -name 'videoovermost.sh' -o -name 'displaymanager*.json'
+LIMIT=$L0
+while read -r f; do
+    case $f in /*) ;; *) continue ;; esac   # skip find's error lines and "(exit N)"
+    [ -f "$f" ] || continue
+    rel=${f#$ROOTFS}
+    cp "$f" "$OUT/files/$(echo "${rel#/}" | tr / _)" 2>/dev/null
+done < "$OUT/nav_find.txt"
+
+# ---- time series: the cluster context and picture change with the maneuver (KDK pop-up,
+#      map zoom), and the encoder's CPU time shows whether it is streaming right now ----
+mkdir "$OUT/series"
+echo "time series: $SAMPLES samples, ${INTERVAL}s apart"
+i=1
+while [ "$i" -le "$SAMPLES" ]; do
+    run "series/${i}_date.txt" date
+    run "series/${i}_dmdt_gs.txt" "$DMDT" gs
+    run "series/${i}_ves_times.txt" pidin -p videoencoderservice times
+    shot 1 "series/${i}_screen_1" "series/${i}_dmdt_ts_1"
+    shot 4 "series/${i}_screen_4" "series/${i}_dmdt_ts_4"
+    [ "$i" -lt "$SAMPLES" ] && sleep "$INTERVAL"
+    i=$((i+1))
+done
+
 sync
 echo "DONE: $OUT"
-echo "Nothing on the unit was changed.  Run again in the next situation (stock nav map / CarPlay)."
+echo "Nothing on the unit was changed.  Run again in the next situation (nav map / nav route / CarPlay)."

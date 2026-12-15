@@ -29,15 +29,16 @@ chmod +x "$T/dmdt" "$T/reader"
 shells=
 for s in /bin/ksh /bin/mksh "$(command -v mksh 2>/dev/null)" /bin/dash /bin/sh; do [ -x "$s" ] && shells="$shells $s"; done
 for sh in $shells; do
-    rm -rf "$T/card" "$T/unit" "$T/tmp" "$T/log"; mkdir -p "$T/card" "$T/tmp" "$T/unit/mnt/app/eso/hmi" "$T/unit/mnt/system/etc/eso/production"
+    rm -rf "$T/card" "$T/unit" "$T/tmp" "$T/log"; mkdir -p "$T/card" "$T/tmp" "$T/unit/mnt/app/eso/hmi" "$T/unit/mnt/system/etc/eso/production" "$T/unit/mnt/app/navigation/resources/app/au/nar/pcconfig"
+    echo 'KVS_Most 800 252' > "$T/unit/mnt/app/navigation/resources/app/au/nar/pcconfig/komoviewstyle.conf"
     cp -R "$ROOT/clusterdump_MoreIncredibleBash/mod" "$T/card/"
     : > "$T/unit/mnt/app/eso/hmi/enableKombiMapMOST"
     echo v > "$T/unit/mnt/app/eso/hmi/version.properties"
     echo '{}' > "$T/unit/mnt/system/etc/eso/production/displaymanager.json"
     before=$(find "$T/unit" -type f | sort | xargs cksum)
-    env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_TEST_LOG="$T/log" \
+    env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
         "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 1"
-    env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_TEST_LOG="$T/log" \
+    env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
         "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 2"
     O=$T/card/cluster_dump/001
     [ -d "$T/card/cluster_dump/002" ] || fail "$sh" "second save not numbered 002"
@@ -46,9 +47,13 @@ for sh in $shells; do
     [ "$(cat "$O/screen_0.png")" = png0 ] && [ "$(cat "$O/screen_1.png")" = png1 ] || fail "$sh" "screenshots not saved"
     [ ! -e "$O/screen_4.png" ] && grep -q 'stopped after 2s' "$O/dmdt_ts_4.txt" || fail "$sh" "hanging dmdt not stopped"
     [ -f "$O/files/mnt_app_eso_hmi_version.properties" ] && [ -f "$O/files/mnt_system_etc_eso_production_displaymanager.json" ] || fail "$sh" "configs not copied"
+    [ -f "$O/files/mnt_app_navigation_resources_app_au_nar_pcconfig_komoviewstyle.conf" ] || fail "$sh" "komoviewstyle.conf not found and copied"
+    grep -q 'context id: 72' "$O/series/2_dmdt_gs.txt" && [ "$(cat "$O/series/1_screen_1.png")" = png1 ] || fail "$sh" "time series missing"
+    [ ! -e "$O/series/3_dmdt_gs.txt" ] || fail "$sh" "more samples than CD_SAMPLES"
+    grep -q 'reader -O 412 -L 1 28442848 100' "$O/videoovermost_gate.txt" || fail "$sh" "videoovermost gate not read"
     ! grep -vqE '^(gs|gd|gc|ts [014] .*)$' "$T/log" || fail "$sh" "dmdt called with: $(grep -vE '^(gs|gd|gc|ts)' "$T/log" | head -1)"
     [ "$before" = "$(find "$T/unit" -type f | sort | xargs cksum)" ] || fail "$sh" "unit files changed"
     sleep 1
     [ -z "$(ls "$T/tmp")" ] || fail "$sh" "temporary files left: $(ls "$T/tmp")"
 done
-echo "cluster dump M.I.B.: read-only, numbered saves, MOST mode, async screenshots, time limit:$shells PASS"
+echo "cluster dump M.I.B.: read-only, numbered saves, MOST mode, async screenshots, time series, nav configs, time limit:$shells PASS"
