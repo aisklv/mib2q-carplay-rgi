@@ -28,6 +28,8 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 4. Connect the iPhone by USB, open Apple Maps or Google Maps with a route, run the script again.
 5. Send the `cluster_dump` folder from the card (`001`, `002`, ...). `sloginfo.txt` and
    `sloginfo_rcc.txt` may contain your phone's name: look through them before posting publicly.
+   It also helps to run it once after installing the CarPlay mod (with CarPlay connected): the
+   dump then records what the mod decided about the cluster.
 
 ## What is saved
 
@@ -41,8 +43,11 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 | `e2p_train.txt`, `e2p_mu.txt` | firmware train and MU version (EEPROM, ASCII bytes) |
 | `pidin_*.txt`, `ves_*.txt`, `mlb_ls.txt` | processes, video encoder, MOST channels |
 | `sloginfo.txt`, `sloginfo_rcc.txt` | system log of the MMX and of the RCC (MOST stack) |
+| `airplay_lib.txt`, `airplay_cksum.txt` | size and checksum of the CarPlay library (and its `.carplay-stock` backup): whether the mod's hook fits this firmware |
+| `pf_carplay.txt` | the firewall's CarPlay lines |
+| `carplay_cluster_log.txt` | only when the CarPlay mod is installed: its cluster decisions (platform path, geometry, contexts) from its logs; no other log line is copied |
 | `nav_find.txt` | where `komoviewstyle.conf`, `mapprefs.xml`, graphics and cluster-coding files live |
-| `files/` | version files, display, video encoder, DIO and navigation cluster configs |
+| `files/` | version files, display (incl. `qcdisplaycfg_MMX2.xml`), video encoder, DIO, smartphone integrator and navigation cluster configs; with the mod installed also `carplay.env` and `cluster_fps` |
 | `series/` | 4 samples 5 s apart: `dmdt gs`, video encoder CPU time, cluster screenshots |
 
 ---
@@ -69,3 +74,5 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
    скрипт ещё раз.
 5. Пришлите папку `cluster_dump` с карты (`001`, `002`, ...). В `sloginfo.txt` и
    `sloginfo_rcc.txt` может быть имя телефона — просмотрите их перед публичной отправкой.
+   Полезно снять дамп ещё раз после установки мода (с подключённым CarPlay): тогда в нём будет
+   видно, что мод решил про приборку.

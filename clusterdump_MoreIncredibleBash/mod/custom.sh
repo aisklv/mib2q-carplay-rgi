@@ -175,8 +175,31 @@ run tmp_ls.txt ls -la "$TMPD/"
 run e2p_train.txt on -f rcc /usr/apps/modifyE2P r 3A0 19
 run e2p_mu.txt on -f rcc /usr/apps/modifyE2P r 3B9 4
 
+# ---- CarPlay: does the hook fit this train's CarPlay library (the release was verified on
+#      210.81; the installer's binary patches check offsets), and the firewall's CarPlay lines ----
+AIRPLAY=/mnt/app/eso/lib/libairplay.so
+run airplay_lib.txt ls -l "$ROOTFS$AIRPLAY" "$ROOTFS$AIRPLAY.carplay-stock"
+run airplay_cksum.txt cksum "$ROOTFS$AIRPLAY" "$ROOTFS$AIRPLAY.carplay-stock"
+PFD=$ROOTFS/mnt/system/etc
+run pf_carplay.txt grep -n -i -e carplay -e 6031 "$PFD/pf.conf" "$PFD/pf.ecm0.conf" "$PFD/pf.mlan0.conf" "$PFD/pf.ppp0.conf"
+
+# ---- When the CarPlay mod is installed: what it decided about this cluster (platform path,
+#      geometry, contexts, frame rate), from its own logs in RAM.  Only these lines are kept. ----
+HOOKS=$ROOTFS/mnt/app/root/hooks
+if [ -f "$HOOKS/carplay.env" ]; then
+    echo "carplay mod installed ($(sed -n 's/^export CLUSTER_KIND=//p' "$HOOKS/carplay.env" 2>/dev/null))" >> "$OUT/info.txt"
+    run carplay_cluster_log.txt grep -h -E 'cluster platform:|cluster geometry|cluster -> ctx|MOST|context drift|ctx [0-9]+ pending|sink open|Screen/EGL open' \
+        "$TMPD/carplay_java.log" "$TMPD/carplay_hook.log" "$TMPD/altscreen_render.log"
+else
+    echo "carplay mod not installed" >> "$OUT/info.txt"
+fi
+
 mkdir "$OUT/files"
-copy /mnt/app/eso/hmi/version.properties \
+copy /mnt/app/root/hooks/carplay.env \
+     /mnt/persist/carplay/cluster_fps \
+     /proc/boot/qcdisplaycfg_MMX2.xml \
+     /mnt/system/etc/eso/production/smartphone_integrator.json \
+     /mnt/app/eso/hmi/version.properties \
      /mnt/app/eso/hmi/TTVersion.properties \
      /net/rcc/dev/shmem/version.txt \
      /mnt/system/etc/eso/production/displaymanager.json \
@@ -191,7 +214,8 @@ copy /mnt/app/eso/hmi/version.properties \
 L0=$LIMIT; LIMIT=60                     # a walk of the navigation tree takes a while
 run nav_find.txt find "$ROOTFS/mnt/app/navigation" "$ROOTFS/mnt/app/eso" "$ROOTFS/mnt/system/etc" \
     -name komoviewstyle.conf -o -name mapprefs.xml -o -name 'graphics*.conf' \
-    -o -name 'clusterCoding*' -o -name 'videoovermost.sh' -o -name 'displaymanager*.json'
+    -o -name 'clusterCoding*' -o -name 'videoovermost.sh' -o -name 'displaymanager*.json' \
+    -o -name 'qcdisplaycfg*'
 LIMIT=$L0
 while read -r f; do
     case $f in /*) ;; *) continue ;; esac   # skip find's error lines and "(exit N)"
