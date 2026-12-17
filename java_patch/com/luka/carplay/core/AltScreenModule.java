@@ -55,6 +55,13 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * CombiMapController runs a MOST cluster at FPS_FULL = 10 (reduced 1, off 0); start there until
      * the encoder's CPU time and the cluster picture have been checked on a Top-Kombi car. */
     private static final int CLUSTER_FPS      = 10;
+    /* Car-test knob for that rate: one decimal integer 1..30 (the phone sends at most 30) in this
+     * file, e.g. `echo 20 > /mnt/persist/carplay/cluster_fps`.  Read at every MOST takeover, so a
+     * new value applies from the next CarPlay connection without a reboot; delete the file to go
+     * back to CLUSTER_FPS.  Missing, unreadable or out-of-range content means CLUSTER_FPS. */
+    private static final String MOST_FPS_FILE = "/mnt/persist/carplay/cluster_fps";
+    private static final int MOST_FPS_MAX = 30;
+    private static volatile String mostFpsPath = MOST_FPS_FILE;   /* tests redirect it */
     /* MOST release: the last stock terminal-1 context/rate DisplayManagerMIB2High recorded.  Ctx 74
      * starts with the KDK maneuver (20), which the MOST encoder would capture alone, so without a
      * recorded stock context the release falls back to the stock map context 72 = {33}. */
@@ -111,6 +118,34 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     /** True while CarPlay's map owns a MOST cluster: stock encoder-rate writes must not reach it. */
     public static boolean ownsMostClusterRate() {
         return useMostEncoderRate && isConnected();
+    }
+
+    /** MOST encoder rate for a CarPlay takeover: the trial file's value, else CLUSTER_FPS.
+     *  WARN-level, because the production log threshold is WARN and a trial must be visible. */
+    static int mostClusterFps() {
+        String path = mostFpsPath;
+        java.io.File file = new java.io.File(path);
+        if (!file.isFile()) return CLUSTER_FPS;
+        java.io.FileInputStream in = null;
+        String text = null;
+        try {
+            in = new java.io.FileInputStream(file);
+            byte[] buf = new byte[16];
+            int n = in.read(buf);
+            text = n > 0 ? new String(buf, 0, n, "US-ASCII").trim() : "";
+            int fps = Integer.parseInt(text);
+            if (fps >= 1 && fps <= MOST_FPS_MAX) {
+                Log.w(TAG, "MOST cluster rate " + fps + " fps from " + path);
+                return fps;
+            }
+        } catch (Throwable t) {
+            /* unreadable or not a number: fall through to the default */
+        } finally {
+            if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
+        }
+        Log.w(TAG, "ignoring " + path + " (\"" + text + "\", want 1.." + MOST_FPS_MAX
+            + "); MOST cluster rate " + CLUSTER_FPS + " fps");
+        return CLUSTER_FPS;
     }
 
     /** The physical context a release writes for the logical stock target 74. */
@@ -748,7 +783,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                 }
                 if (stillValid) {
                     if (useMostEncoderRate) {
-                        d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                        d.setUpdateRate(TERMINAL_CLUSTER, mostClusterFps());
                     }
                     com.luka.carplay.cluster.ClusterLayerController.reapply();
                 }

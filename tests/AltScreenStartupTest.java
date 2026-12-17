@@ -87,7 +87,20 @@ public final class AltScreenStartupTest {
              * the old fixed release (74 at 30 fps) so they keep testing the worker alone. */
             field("stockClusterCtx").setInt(null, 74);
             field("stockClusterRate").setInt(null, 30);
-        } else if ("most-recorded".equals(scenario)) {
+        }
+        int takeoverRate = 10;
+        if ("most-fps-file".equals(scenario) || "most-fps-bad".equals(scenario)) {
+            java.io.File knob = java.io.File.createTempFile("cluster_fps", ".txt");
+            knob.deleteOnExit();
+            java.io.FileOutputStream out = new java.io.FileOutputStream(knob);
+            out.write(("most-fps-file".equals(scenario) ? " 20\n" : "45\n").getBytes("US-ASCII"));
+            out.close();
+            field("mostFpsPath").set(null, knob.getPath());
+            if ("most-fps-file".equals(scenario)) takeoverRate = 20;   /* "45" is above 30: default 10 */
+        } else {
+            field("mostFpsPath").set(null, "/nonexistent/carplay/cluster_fps");
+        }
+        if ("most-recorded".equals(scenario)) {
             AltScreenModule.noteStockClusterContext(75);
             AltScreenModule.noteStockClusterRate(1);
             AltScreenModule.noteStockClusterContext(81);   /* our own ids are never a stock target */
@@ -119,7 +132,10 @@ public final class AltScreenStartupTest {
         if (most) {
             display.expect(72);
             display.expect(81);
-            check(display.rate == 10, "MOST takeover must run the encoder at stock's 10 fps, got " + display.rate);
+            /* the worker sets the rate right AFTER the context write: wait for that call */
+            for (int i = 0; i < 300 && display.rateCalls == 0; i++) Thread.sleep(10);
+            check(display.rate == takeoverRate,
+                "MOST takeover rate " + display.rate + ", expected " + takeoverRate);
             check(AltScreenModule.ownsMostClusterRate(), "CarPlay must hold the MOST encoder rate");
             AltScreenModule.setNavActive(true);
             display.expectQuiet();   /* guidance keeps 81: 80 would show plane 98 alone on MOST */
