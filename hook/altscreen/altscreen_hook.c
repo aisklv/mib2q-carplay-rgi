@@ -34,6 +34,7 @@
 #include "../framework/bus.h"
 #include "altscreen_hook.h"
 #include "maps_profile.h"
+#include "../../common/cluster_geometry.h"
 #include "altscreen_av.h"
 #include "../../common/alt_timing_stats.h"
 #include "avcc_config.h"
@@ -296,88 +297,8 @@ static int set_i64(void *d, const char *key, int64_t val)
     return rc;
 }
 
-/* Audi Kombi (instrument-cluster) panel — from firmware qcdisplaycfg_MMX2.xml
- * "Audi 1440x542 Kombi panel" (uVisWidth 1440 / uVisHeight 542); LVDS2 = Cluster
- * Display (displaymanager.json id 4).  CarPlay encodes the 111 stream at the size
- * we advertise here, so this MUST equal the panel. */
-#define CLUSTER_W       1440
-#define CLUSTER_H       542
-
-/* Physical panel size in millimetres, as widthPhysical/heightPhysical.
- *
- * The Audi Virtual Cockpit is a 12.3" panel: 1440x542 across a 312.4 mm diagonal is 4.93 px/mm,
- * i.e. 292 x 110 mm at ~125 dpi.  This used to advertise 180 x 68, which is 8.00 px/mm = 203 dpi
- * and implies a 7.6" cluster - wrong by a wide margin, and wrong in the direction that matters.
- *
- * Stock advertises 188 x 88 for the main panel (AbstractTerminalModeConfiguration:
- * sysConst(522) == 2 ? 188 : 152 / 88 : 91), i.e. 5.45 px/mm = 138 dpi, implying 8.17" - which
- * matches the real 8.25" screen.  292 x 110 implies 12.28" against a real 12.3", so the cluster is
- * legitimately slightly COARSER than the main screen (125/138 = 0.91x).  180 x 68 claimed the
- * opposite and by a lot (1.47x) for a panel it described as 7.6".
- *
- * NOTE, so nobody rebuilds a story on this: this is a correctness fix, not a known fix for the
- * old-iOS connect failures.  iOS <= 26 does carry a single car-wide zoomFactor
- * (-[CRCarKitServiceAgent fetchCarPlayControlAdvertisingForUSBWithReply:] ->
- * initWithDisplayScaleMode:zoomFactor:) where iOS 27 uses zoomFactorByDisplayIndex, but that zoom
- * is looked up from the phone's own CRCarPlayCapabilities store by vehicle UUID - it is NOT derived
- * from these fields.  Where our physical size is actually read is CarKit's display parsing, which
- * has not been decompiled for this field.  See docs/connect-and-usb/IOS_VERSION_GATE.md. */
-#define CLUSTER_PHYS_W  292
-#define CLUSTER_PHYS_H  110
-
-/* Instrument-cluster calibration grid is 16 columns (A..P) by 6 rows on the
- * 1440x542 panel: one column is exactly 90 px; the row boundaries are rounded
- * to 0/90/181/271/361/452/542.
- *
- * CarKit 26.6 represents CARScreenViewArea.visibleFrame and safeFrame as two
- * separate CGRects.  The 1440x542 cluster stream is rejected during activation
- * when either declared visibleFrame is reduced to our physical safe region, so
- * both advertised view areas must retain the full encoded visibleFrame.  The
- * physical non-rectangular masks cannot be represented exactly; keep critical
- * UI in the nested safe frame:
- *
- *   fullscreen rectangular safeArea: x 330..1110, y 88..382 = (330,88) 780x294
- *              (clears the left/right small-stage gauge bezels in D4..D5 and M4..M5)
- *   sportscreen rectangular safeArea (compact Sport layout):
- *              = x 108..456, y 88..382 = (108,88) 348x294
- *              (clears the top-left bezel in B2 and the central tachometer in F3..F4)
- *   classicscreen compact safeArea, between the two big gauges, 2 px left of centre:
- *              = x 538..898, y 88..382 = (538,88) 360x294
- *
- * Top/bottom edges: the VC top header border ends at y=84 and the translucent
- * NavStatus bar ("10ft ... 100ft N" in fullscreen, "offroad" in small stage)
- * starts at y=384 over row 5 while row 6 is behind the clock/temperature bar.
- * Maps anchors its bottom text to the safeArea edge, so y=88..382 keeps the
- * full safe frame strictly between both bars (calibration-grid photos,
- * 2026-09-19 and 2026-11-04).
- *
- * The background may render under a physical mask; route focus and critical UI
- * stay inside these nested safe rectangles. */
-#define FULL_SAFE_X     330
-#define FULL_SAFE_Y      88
-#define FULL_SAFE_W     780
-#define FULL_SAFE_H     294
-
-/* Zone safe areas run y=88..382 (294 px tall): CarPlaySupport's
- * CPSInstrumentClusterCardLayout treats a safe area narrower than ~498 px (660 px at its
- * 0.153 mm reference pitch, our pitch 292/1440 mm) as "narrow" and then needs
- * 0.3*height > ~86.8 px for the centred card layout; below that it logs "Undefined layout
- * (0), will not show cluster content" and hides ETA and turn card for third-party apps. */
-#define SMALLSCREEN_SAFE_X      108
-#define SMALLSCREEN_SAFE_Y       88
-#define SMALLSCREEN_SAFE_W      348
-#define SMALLSCREEN_SAFE_H      294
-/* Not 540: a view-area switch between two safe areas with the same centre x (540+360/2 ==
- * 330+780/2 == 720) leaves a third-party app's maneuver card at the compact width against
- * the left edge of the fullscreen safe area until the next showUI with another position.
- * Sport <-> fullscreen, whose centres differ, never did. With the compact area 2 px off
- * centre the phone lays the card out again by itself (iOS 26.6.2, Waze, card position
- * Centre, 2026-12-07; issue #119). */
-#define CLASSICSCREEN_SAFE_X    538
-#define CLASSICSCREEN_SAFE_W    360
-typedef char alt_safe_centres_differ[
-    (2 * CLASSICSCREEN_SAFE_X + CLASSICSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W &&
-     2 * SMALLSCREEN_SAFE_X + SMALLSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W) ? 1 : -1];
+/* Cluster panel constants (VC 1440x542, safe frames) and the Top-Kombi custom window:
+ * common/cluster_geometry.h (shared with altscreen_render). */
 
 /* one rect dict, iOS keys: {originXPixels, originYPixels, widthPixels, heightPixels}
  * (CarKit CROrigin/CRSizeFromAirPlayDictionary). */
@@ -500,24 +421,47 @@ static int alt_cluster_max_fps(void)
     return 30;
 }
 
+static const char *alt_geom_getenv(const char *name) { return getenv(name); }
+
+/* The geometry for this /info.  Resolved every time (environment reads only), and the
+ * outcome is logged at WARN on the first call and whenever it changes, so a Top-Kombi
+ * window or a rejected setting is visible in a normal-level log. */
+static void alt_cluster_geometry_current(alt_cluster_geometry_t *g)
+{
+    static int logged_rc = -1, logged_w, logged_h;
+    int rc = alt_cluster_geometry_resolve(g, alt_geom_getenv);
+    if (rc != logged_rc || g->width != logged_w || g->height != logged_h) {
+        logged_rc = rc; logged_w = g->width; logged_h = g->height;
+        if (rc != ALT_GEOM_OK)
+            LOG_WARN(LOG_MODULE, "cluster geometry: %s", alt_cluster_geometry_problem(rc));
+        if (g->custom)
+            LOG_WARN(LOG_MODULE, "cluster geometry: custom window %dx%d", g->width, g->height);
+        else
+            LOG_WARN(LOG_MODULE, "cluster geometry: VC panel %dx%d", g->width, g->height);
+    }
+}
+
 static void *build_cluster_dict(int night, int zone_mode)
 {
+    alt_cluster_geometry_t geom;
     int properties_ok = 0;
     int view_areas_ok = 0;
     int initial_stream_ok = 0;
     int adjacent_ok = 0;
     int initial_area = (zone_mode == 1) ? 1 : ((zone_mode == 2) ? 2 : 0);
-    void *d = cf_dictm(0, 0, dict_keycb, dict_valcb);
+    void *d;
+    alt_cluster_geometry_current(&geom);
+    d = cf_dictm(0, 0, dict_keycb, dict_valcb);
     if (!d) return 0;
     if (set_str(d, "name", "Instrument Cluster") != 0 ||
         set_i64(d, "type", 111) != 0 ||
         /* Wired keeps stock dio_manager.json maxFPS=30; wireless defaults to 15
          * (overridable via ALTSCREEN_WIRELESS_MAX_FPS) to protect main 110 bitrate. */
         set_i64(d, "maxFPS", alt_cluster_max_fps()) != 0 ||
-        set_i64(d, "widthPixels", CLUSTER_W) != 0 ||
-        set_i64(d, "heightPixels", CLUSTER_H) != 0 ||
-        set_i64(d, "widthPhysical", CLUSTER_PHYS_W) != 0 ||
-        set_i64(d, "heightPhysical", CLUSTER_PHYS_H) != 0)
+        set_i64(d, "widthPixels", geom.width) != 0 ||
+        set_i64(d, "heightPixels", geom.height) != 0 ||
+        set_i64(d, "widthPhysical", geom.phys_w_mm) != 0 ||
+        set_i64(d, "heightPhysical", geom.phys_h_mm) != 0)
         goto fail;
     /* CarKit's CARDisplayInfo parser reads the display identifier as "uid" (verified in the
      * iOS 26.1 CarKit decompile — initWithPhysicalScreenDictionary reads objectForKey:@"uid";
@@ -589,15 +533,15 @@ static void *build_cluster_dict(int night, int zone_mode)
         void *k   = cf_str(0, "viewAreas", CFENC_UTF8);
         void *arr = cf_arrm(0, 3, arr_cb);
         if (arr) {
-            void *full = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                        FULL_SAFE_X, FULL_SAFE_Y,
-                                        FULL_SAFE_W, FULL_SAFE_H);
-            void *split = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                         SMALLSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y,
-                                         SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
-            void *classic = build_viewarea(0, 0, CLUSTER_W, CLUSTER_H,
-                                           CLASSICSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y,
-                                           CLASSICSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
+            void *full = build_viewarea(0, 0, geom.width, geom.height,
+                                        geom.full.x, geom.full.y,
+                                        geom.full.w, geom.full.h);
+            void *split = build_viewarea(0, 0, geom.width, geom.height,
+                                         geom.sport.x, geom.sport.y,
+                                         geom.sport.w, geom.sport.h);
+            void *classic = build_viewarea(0, 0, geom.width, geom.height,
+                                           geom.classic.x, geom.classic.y,
+                                           geom.classic.w, geom.classic.h);
             if (full && split && classic && k) {
                 cf_arrapp(arr, full);
                 cf_arrapp(arr, split);
@@ -606,10 +550,10 @@ static void *build_cluster_dict(int night, int zone_mode)
                 view_areas_ok = 1;
                 LOG_INFO(LOG_MODULE,
                          "declared viewAreas: visible=(0,0 %dx%d); fullscreen=(%d,%d %dx%d); sportscreen=(%d,%d %dx%d); classicscreen=(%d,%d %dx%d)",
-                         CLUSTER_W, CLUSTER_H,
-                         FULL_SAFE_X, FULL_SAFE_Y, FULL_SAFE_W, FULL_SAFE_H,
-                         SMALLSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y, SMALLSCREEN_SAFE_W, SMALLSCREEN_SAFE_H,
-                         CLASSICSCREEN_SAFE_X, SMALLSCREEN_SAFE_Y, CLASSICSCREEN_SAFE_W, SMALLSCREEN_SAFE_H);
+                         geom.width, geom.height,
+                         geom.full.x, geom.full.y, geom.full.w, geom.full.h,
+                         geom.sport.x, geom.sport.y, geom.sport.w, geom.sport.h,
+                         geom.classic.x, geom.classic.y, geom.classic.w, geom.classic.h);
             }
             if (full && cf_rel) cf_rel(full);
             if (split && cf_rel) cf_rel(split);

@@ -9,7 +9,8 @@
  *     we feed the received bytes straight to OMX_EmptyThisBuffer (first buffer flagged
  *     CODECCONFIG, the SPS/PPS header the hook sends before the first frame).
  *   - GEOMETRY comes from the cluster size WE advertised in /info (env ALTSCREEN_W/H,
- *     default 1440x542).  The MU1316/APQ8064 decoder reaches Idle only with native
+ *     default 1440x542, parsed by common/cluster_geometry.h exactly as the hook does).
+ *     The MU1316/APQ8064 decoder reaches Idle only with native
  *     Qualcomm 32m tiled output (OMX 0x7f000004 / Screen 0x1000c).  OMX remains
  *     bound to native Screen WINDOW buffers exactly like stock libairplay 210.
  *     After FillBufferDone, EGL imports that exact Screen buffer as an external
@@ -36,6 +37,7 @@
 #include "pipeline_timing.h"
 #include "../common/alt_timing_stats.h"
 #include "loader/loader_layout.h"
+#include "../common/cluster_geometry.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1502,8 +1504,11 @@ static int _FeedInput(ScreenSink *me, const uint8_t *data, uint32_t len, OMX_U32
 }
 
 /* ---- sink API ------------------------------------------------------------- */
+static const char *_GeomGetenv(const char *name) { return getenv(name); }
+
 int av_sink_open(void) {
-    const char *ew = getenv("ALTSCREEN_W"), *eh = getenv("ALTSCREEN_H");
+    alt_cluster_geometry_t geom;
+    int geom_rc = alt_cluster_geometry_resolve(&geom, _GeomGetenv);
     uint64_t begin = _NowMs();
     int result;
     memset(&g_ss, 0, sizeof(g_ss));
@@ -1513,8 +1518,13 @@ int av_sink_open(void) {
     }
     pthread_mutex_init(&g_ss.lock, NULL);
     _CondInit(&g_ss.cond);
-    g_ss.width  = ew ? atoi(ew) : 1440;           /* = advertised cluster size = Audi Kombi panel */
-    g_ss.height = eh ? atoi(eh) : 542;            /* qcdisplaycfg_MMX2.xml: "Audi 1440x542 Kombi panel" */
+    /* The size the hook advertised for stream 111, by the same rules (common/cluster_geometry.h):
+     * the VC panel 1440x542 unless ALTSCREEN_W/H name a valid even Top-Kombi window. */
+    g_ss.width  = geom.width;
+    g_ss.height = geom.height;
+    if (geom_rc != ALT_GEOM_OK)
+        fprintf(stderr, "altscreen_render[qnx]: cluster geometry: %s\n",
+                alt_cluster_geometry_problem(geom_rc));
     fprintf(stderr, "altscreen_render[qnx]: sink open (%dx%d, OMX 32m Screen buffer -> EGL GPU RGBA)\n",
             g_ss.width, g_ss.height);
     result = _CreateEarlyPresent(&g_ss);

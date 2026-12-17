@@ -63,11 +63,27 @@ static void t_set(void *d, const void *k, const void *v)
             g_cluster_props = (const mock_arr_t *)v;
     }
 }
+/* Every integer the cluster /info builder writes, in order (geometry checks). */
+static const char *g_ikeys[96];
+static int64_t g_ivals[96];
+static int g_nints;
 static int t_seti(void *d, const void *k, int64_t v)
 {
     (void)d;
     if (!strcmp(k, "nightMode")) written = v;
+    if (g_nints < (int)(sizeof(g_ivals) / sizeof(g_ivals[0]))) {
+        g_ikeys[g_nints] = (const char *)k;
+        g_ivals[g_nints++] = v;
+    }
     return 0;
+}
+/* The n-th (0-based) value written under key, or -1. */
+static int64_t nth_int(const char *key, int n)
+{
+    int i;
+    for (i = 0; i < g_nints; ++i)
+        if (!strcmp(g_ikeys[i], key) && n-- == 0) return g_ivals[i];
+    return -1;
 }
 static int64_t t_geti(void *d, const void *k, void *err)
 {
@@ -113,6 +129,55 @@ static void test_cluster_dict_properties(void)
     assert(g_cluster_props == NULL);
 }
 
+/* /info carries the frame size, millimetres and the three view areas (each a visible
+ * frame + safeArea rect, in that order) from cluster_geometry.h: the VC panel by
+ * default, the Top-Kombi window from ALTSCREEN_W/H/SAFE. */
+static void expect_geometry(int64_t w, int64_t h, int64_t mw, int64_t mh,
+                            const int64_t safe[3][4])
+{
+    int area;
+    assert(nth_int("widthPixels", 0) == w && nth_int("heightPixels", 0) == h);
+    assert(nth_int("widthPhysical", 0) == mw && nth_int("heightPhysical", 0) == mh);
+    for (area = 0; area < 3; ++area) {
+        /* widthPixels #1+2*area is the visible frame, #2+2*area its safeArea */
+        assert(nth_int("widthPixels", 1 + 2 * area) == w);
+        assert(nth_int("heightPixels", 1 + 2 * area) == h);
+        assert(nth_int("originXPixels", 1 + 2 * area) == safe[area][0]);
+        assert(nth_int("originYPixels", 1 + 2 * area) == safe[area][1]);
+        assert(nth_int("widthPixels", 2 + 2 * area) == safe[area][2]);
+        assert(nth_int("heightPixels", 2 + 2 * area) == safe[area][3]);
+    }
+}
+
+static void test_cluster_dict_geometry(void)
+{
+    static const int64_t vc[3][4] = {{330, 88, 780, 294}, {108, 88, 348, 294}, {538, 88, 360, 294}};
+    static const int64_t kombi[3][4] = {{127, 0, 546, 298}, {127, 0, 546, 298}, {127, 0, 546, 298}};
+    cf_dictm = t_dictm;
+    cf_arrm = t_arrm;
+    cf_arrapp = t_arrapp;
+    cf_arrappi64 = t_arrappi64;
+    cf_arrappc = t_arrappc;
+    g_fail_arrappc_at = -1;
+
+    unsetenv("ALTSCREEN_W"); unsetenv("ALTSCREEN_H"); unsetenv("ALTSCREEN_SAFE");
+    g_arr_used = 0; g_nints = 0;
+    assert(build_cluster_dict(0, 0) != NULL);
+    expect_geometry(1440, 542, 292, 110, vc);
+
+    setenv("ALTSCREEN_W", "800", 1); setenv("ALTSCREEN_H", "298", 1);
+    setenv("ALTSCREEN_SAFE", "127,0,546,298", 1);
+    g_arr_used = 0; g_nints = 0;
+    assert(build_cluster_dict(0, 2) != NULL);
+    expect_geometry(800, 298, 162, 60, kombi);
+
+    setenv("ALTSCREEN_H", "299", 1);   /* odd: the VC panel, not a half-applied window */
+    g_arr_used = 0; g_nints = 0;
+    assert(build_cluster_dict(0, 0) != NULL);
+    expect_geometry(1440, 542, 292, 110, vc);
+    unsetenv("ALTSCREEN_W"); unsetenv("ALTSCREEN_H"); unsetenv("ALTSCREEN_SAFE");
+}
+
 int main(void)
 {
     void *s = (void *)0x100;
@@ -142,6 +207,7 @@ int main(void)
     alt_on_server_info(s, (void *)6);
     assert(g_alt_night_mode == 1);
     test_cluster_dict_properties();
-    puts("altscreen_night_test: /info seeds until dio sets the mode, stale /info kept out + cluster properties PASS");
+    test_cluster_dict_geometry();
+    puts("altscreen_night_test: /info seeds until dio sets the mode, stale /info kept out, cluster properties + geometry PASS");
     return 0;
 }
