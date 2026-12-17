@@ -80,12 +80,24 @@ public final class AltScreenStartupTest {
         Display display = new Display();
         String scenario = args[0];
         boolean fpkNoRate = "fpk-no-rate".equals(scenario);
+        boolean most = scenario.startsWith("most-");
         field("useMostEncoderRate").setBoolean(null, !fpkNoRate);
+        if (!most) {
+            /* Scenarios below predate the MOST release target: pin the recorded stock state to
+             * the old fixed release (74 at 30 fps) so they keep testing the worker alone. */
+            field("stockClusterCtx").setInt(null, 74);
+            field("stockClusterRate").setInt(null, 30);
+        } else if ("most-recorded".equals(scenario)) {
+            AltScreenModule.noteStockClusterContext(75);
+            AltScreenModule.noteStockClusterRate(1);
+            AltScreenModule.noteStockClusterContext(81);   /* our own ids are never a stock target */
+            AltScreenModule.noteStockClusterRate(99);      /* out of range: ignored */
+        }
         display.holdBounce = "bounce-loss".equals(scenario);
         field("dm").set(module, display.manager());
         field("connected").setBoolean(null, true);
         field("desiredCtx").setInt(null, 81);
-        if ("warm".equals(scenario) || fpkNoRate || display.holdBounce)
+        if ("warm".equals(scenario) || fpkNoRate || display.holdBounce || most)
             setRendererReady(true);
         final CountDownLatch started = new CountDownLatch(1);
         Thread worker = new Thread(new Runnable() {
@@ -104,7 +116,25 @@ public final class AltScreenStartupTest {
         check(AltScreenModule.isConnected(), "ownership intent must precede readiness");
         check(AltScreenModule.consumeSteeringWheelScale(0), "roller pin lost during startup");
 
-        if ("stop".equals(scenario)) {
+        if (most) {
+            display.expect(72);
+            display.expect(81);
+            check(display.rate == 10, "MOST takeover must run the encoder at stock's 10 fps, got " + display.rate);
+            check(AltScreenModule.ownsMostClusterRate(), "CarPlay must hold the MOST encoder rate");
+            AltScreenModule.setNavActive(true);
+            display.expectQuiet();   /* guidance keeps 81: 80 would show plane 98 alone on MOST */
+            check(field("desiredCtx").getInt(null) == 81, "MOST guidance selected " + field("desiredCtx").getInt(null));
+            AltScreenModule.setNavActive(false);
+            if ("most-recorded".equals(scenario))
+                AltScreenModule.noteStockClusterRate(0);   /* stock turned the map off meanwhile */
+            publishStop(module);
+            boolean recorded = "most-recorded".equals(scenario);
+            display.expect(recorded ? 75 : 72);
+            display.expectQuiet();
+            check(display.rate == (recorded ? 0 : 10),
+                "MOST release restored rate " + display.rate);
+            check(!AltScreenModule.ownsMostClusterRate(), "MOST rate still held after release");
+        } else if ("stop".equals(scenario)) {
             display.expectQuiet();
             publishStop(module);
             display.expect(74);

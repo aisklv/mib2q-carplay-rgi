@@ -8,7 +8,7 @@
 
 - Target car: Audi A4 B9 with an analog cluster and a colour display that shows the stock navigation map, `MHI2Q_ER_AUG22_P4212_MU1177`. That train is not in the installer's verified list (`install_MoreIncredibleBash/mod/custom.sh:1099`).
 - Waiting for three cluster dumps from that car (`clusterdump_MoreIncredibleBash`: nav map without a route, with a route, CarPlay by cable).
-- No code for the MOST path is written yet. This note is the plan and the findings it rests on. **[code]** for our tree, **[mcm]** for mib-cluster-map's tree and docs.
+- Done in code (plan steps 1–3, host-tested, not car-tested): MOST contexts, the 10 fps rate, stock rate writes held off, and the release to the last stock context and rate. The geometry, installer, `dmdt` shim and dump steps (4–7) are open. **[code]** for our tree, **[mcm]** for mib-cluster-map's tree and docs.
 
 ## 🔍 How mib-cluster-map does it (Harman MHI2, not MHI2Q)
 
