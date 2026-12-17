@@ -9,6 +9,7 @@ Run `scripts/prepare_install.sh` from the repository root to build the unified r
 | `build/install_<stamp>.zip` | `build/release/install/mod/` | Install or update CarPlay |
 | `build/uninstall_<stamp>.zip` | `build/release/uninstall/mod/` | Restore stock backups and remove project files |
 | `build/logging_<stamp>.zip` | `build/release/logging/mod/` | Collect logs and enable verbose logging |
+| `build/clusterdump_<stamp>.zip` | `build/release/clusterdump/mod/` | Read-only cluster dump for the Top-Kombi work, with the `libdmdt_flush.so` shim ([Top-Kombi over MOST](../cluster-and-rgi/TOP_KOMBI_MOST.md)) |
 
 ### The artifact map
 

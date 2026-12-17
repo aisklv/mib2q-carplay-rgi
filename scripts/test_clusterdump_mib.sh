@@ -2,7 +2,9 @@
 # clusterdump_MoreIncredibleBash/mod/custom.sh on a fake card and unit: numbered saves,
 # MOST map mode detected, dmdt only queried with gs/gd/gc/ts, async screenshots copied and
 # the temporary PNG removed, a hanging dmdt stopped by the time limit, and nothing written
-# outside the card and the temporary dir.  Every POSIX/ksh shell here (QNX 6.5 /bin/sh is pdksh).
+# outside the card and the temporary dir; the dmdt flush shim beside the script is preloaded
+# for dmdt only, its absence is recorded, and an empty dmdt report is flagged in info.txt.
+# Every POSIX/ksh shell here (QNX 6.5 /bin/sh is pdksh).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -10,10 +12,10 @@ fail() { echo "FAIL ($1): $2"; exit 1; }
 
 cat > "$T/dmdt" <<'EOF'
 #!/bin/sh
-echo "$*" >> "$CD_TEST_LOG"
+echo "$*|${LD_PRELOAD:-none}" >> "$CD_TEST_LOG"
 case $1 in
     gs) echo "terminal: LVDS2"; echo "context id: 72" ;;
-    gd) echo "displaymanager knows 7 displayables:" ;;
+    gd) [ -n "${CD_TEST_EMPTY_GD:-}" ] || echo "displaymanager knows 7 displayables:" ;;
     gc) echo "displaymanager knows 87 contexts:" ;;
     ts) case $2 in
             0) (sleep 1; echo png0 > "$3") & ;;      # written async, after dmdt returns
@@ -36,11 +38,20 @@ for sh in $shells; do
     echo v > "$T/unit/mnt/app/eso/hmi/version.properties"
     echo '{}' > "$T/unit/mnt/system/etc/eso/production/displaymanager.json"
     before=$(find "$T/unit" -type f | sort | xargs cksum)
+    : > "$T/card/mod/libdmdt_flush.so"          # run 1: the release zip, shim beside the script
     env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
         "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 1"
+    cp "$T/log" "$T/log1"
+    rm -f "$T/card/mod/libdmdt_flush.so"         # run 2: a repository copy, and gd prints nothing
     env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
-        "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 2"
+        CD_TEST_EMPTY_GD=1 "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 2"
     O=$T/card/cluster_dump/001
+    O2=$T/card/cluster_dump/002
+    grep -q "dmdt shim   yes" "$O/info.txt" && grep -q 'dmdt shim   no' "$O2/info.txt" || fail "$sh" "shim presence not recorded"
+    ! grep -v "|$T/card/mod/libdmdt_flush.so\$" "$T/log1" | grep -q . || fail "$sh" "run 1 dmdt without the shim: $(grep -v libdmdt_flush "$T/log1" | head -1)"
+    grep -q 'dmdt gd      EMPTY' "$O2/info.txt" && ! grep -q 'EMPTY' "$O/info.txt" ||
+        fail "$sh" "empty dmdt report not flagged (or flagged wrongly)"
+    ! grep -q 'dmdt gs      EMPTY' "$O2/info.txt" || fail "$sh" "non-empty gs flagged"
     [ -d "$T/card/cluster_dump/002" ] || fail "$sh" "second save not numbered 002"
     grep -q 'clustermap  MOST' "$O/info.txt" || fail "$sh" "MOST map mode not detected"
     grep -q 'context id: 72' "$O/dmdt_gs.txt" && grep -q 'reader 0 3221356656' "$O/cluster_coding.txt" || fail "$sh" "queries missing"
@@ -51,9 +62,11 @@ for sh in $shells; do
     grep -q 'context id: 72' "$O/series/2_dmdt_gs.txt" && [ "$(cat "$O/series/1_screen_1.png")" = png1 ] || fail "$sh" "time series missing"
     [ ! -e "$O/series/3_dmdt_gs.txt" ] || fail "$sh" "more samples than CD_SAMPLES"
     grep -q 'reader -O 412 -L 1 28442848 100' "$O/videoovermost_gate.txt" || fail "$sh" "videoovermost gate not read"
-    ! grep -vqE '^(gs|gd|gc|ts [014] .*)$' "$T/log" || fail "$sh" "dmdt called with: $(grep -vE '^(gs|gd|gc|ts)' "$T/log" | head -1)"
+    ! grep -vqE '^(gs|gd|gc|ts [014] [^|]*)\|' "$T/log" || fail "$sh" "dmdt called with: $(grep -vE '^(gs|gd|gc|ts)' "$T/log" | head -1)"
+    [ "$(grep -c '|none$' "$T/log")" -gt 0 ] && [ "$(grep -c 'libdmdt_flush' "$T/log")" = "$(wc -l < "$T/log1" | tr -d ' ')" ] ||
+        fail "$sh" "shim preloaded in run 2 or missing in run 1"
     [ "$before" = "$(find "$T/unit" -type f | sort | xargs cksum)" ] || fail "$sh" "unit files changed"
     sleep 1
     [ -z "$(ls "$T/tmp")" ] || fail "$sh" "temporary files left: $(ls "$T/tmp")"
 done
-echo "cluster dump M.I.B.: read-only, numbered saves, MOST mode, async screenshots, time series, nav configs, time limit:$shells PASS"
+echo "cluster dump M.I.B.: read-only, numbered saves, MOST mode, async screenshots, time series, nav configs, time limit, dmdt shim/empty report:$shells PASS"

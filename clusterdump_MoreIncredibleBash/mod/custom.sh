@@ -39,6 +39,10 @@ DMDT=${CD_DMDT:-/eso/bin/apps/dmdt}
 PREADER=${CD_PREADER:-/eso/bin/dumb_persistence_reader}
 [ -x "$PREADER" ] || PREADER=$ROOTFS/mnt/app/eso/bin/dumb_persistence_reader
 LIMIT=${CD_LIMIT:-15}                   # seconds per command
+# dmdt _exit()s without flushing stdio, so its report into a file can be lost.  The release
+# zip (build/clusterdump_<stamp>.zip) ships libdmdt_flush.so beside this script; it is
+# preloaded for dmdt only.  A copy of this folder from the repository has no shim.
+SHIM=${CD_SHIM:-$D/libdmdt_flush.so}
 SAMPLES=${CD_SAMPLES:-4}                # time series: how many samples
 INTERVAL=${CD_INTERVAL:-5}              # time series: seconds between samples
 CARD=${D%/mod}                          # this script sits in <card>/mod/
@@ -70,6 +74,16 @@ case $n in ?) NN=00$n ;; ??) NN=0$n ;; *) NN=$n ;; esac
 OUT=$BASE/$NN
 mkdir "$OUT" || { echo "FAILED mkdir $OUT"; exit 1; }
 echo "custom.sh: saving the cluster dump to $OUT"
+
+# dmdt_q <args...>: dmdt with the flush shim and the unit's library/config paths.  Only
+# through run(), which starts it as a background job: the exec replaces that job, so the
+# time limit kills dmdt itself.
+dmdt_q() {
+    if [ -f "$SHIM" ]; then LD_PRELOAD=$SHIM; export LD_PRELOAD; fi
+    LD_LIBRARY_PATH=/eso/lib:/lib:/usr/lib; IPL_CONFIG_DIR=/etc/eso/production
+    export LD_LIBRARY_PATH IPL_CONFIG_DIR
+    exec "$DMDT" "$@"
+}
 
 # run <file> <command...>: best effort with a time limit; output and errors into <file>.
 run() {
@@ -111,18 +125,25 @@ fi
     echo "clustermap  $MAPMODE"
     echo "card        $CARD"
     echo "script      $D/custom.sh"
+    if [ -f "$SHIM" ]; then echo "dmdt shim   yes ($SHIM)"; else echo "dmdt shim   no (copy of the repository folder; dmdt reports may be empty)"; fi
 } > "$OUT/info.txt"
 
 # ---- DisplayManager: what is declared and what each display shows now (read-only) ----
-run dmdt_gs.txt "$DMDT" gs
-run dmdt_gd.txt "$DMDT" gd
-run dmdt_gc.txt "$DMDT" gc
+run dmdt_gs.txt dmdt_q gs
+run dmdt_gd.txt dmdt_q gd
+run dmdt_gc.txt dmdt_q gc
+# A report with no line of its own (only our "(exit N)" / "(stopped ...)" notes) was lost.
+for q in gs gd gc; do
+    if ! grep -v '^(' "$OUT/dmdt_$q.txt" 2>/dev/null | grep -q .; then
+        echo "dmdt $q      EMPTY - output lost (no flush shim?) or dmdt failed" >> "$OUT/info.txt"
+    fi
+done
 
 # shot <display_id> <png name> <log name>: DM screenshot of one display into $OUT (read-only)
 shot() {
     png=$TMPD/cluster_dump_ts_$1.png
     rm -f "$png"
-    run "$3.txt" "$DMDT" ts "$1" "$png"
+    run "$3.txt" dmdt_q ts "$1" "$png"
     t=0
     while [ "$stopped" = 0 ] && [ ! -s "$png" ] && [ "$t" -lt 3 ]; do sleep 1; t=$((t+1)); done   # the DM writes it async
     if [ -s "$png" ]; then
@@ -186,7 +207,7 @@ echo "time series: $SAMPLES samples, ${INTERVAL}s apart"
 i=1
 while [ "$i" -le "$SAMPLES" ]; do
     run "series/${i}_date.txt" date
-    run "series/${i}_dmdt_gs.txt" "$DMDT" gs
+    run "series/${i}_dmdt_gs.txt" dmdt_q gs
     run "series/${i}_ves_times.txt" pidin -p videoencoderservice times
     shot 1 "series/${i}_screen_1" "series/${i}_dmdt_ts_1"
     shot 4 "series/${i}_screen_4" "series/${i}_dmdt_ts_4"

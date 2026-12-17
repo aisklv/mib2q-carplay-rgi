@@ -5,11 +5,12 @@
 #   ./scripts/prepare_install.sh --no-build         # re-verify & repack existing build outputs
 #   ./scripts/prepare_install.sh [hook_dir]         # optional custom hook dir (default: build/wireless)
 #
-# Stages build/release/{install,uninstall,logging}/mod/ and writes three flat
+# Stages build/release/{install,uninstall,logging,clusterdump}/mod/ and writes four flat
 # M.I.B. release archives (each containing mod/ directly at the ZIP root):
 #   build/install_<stamp>.zip
 #   build/uninstall_<stamp>.zip
 #   build/logging_<stamp>.zip
+#   build/clusterdump_<stamp>.zip   read-only cluster dump (Top-Kombi work) + dmdt flush shim
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -87,19 +88,22 @@ OUT="$PROJECT_DIR/build/release"
 ZIP_OUT="$PROJECT_DIR/build/install_${CARPLAY_BUILD_STAMP}.zip"
 UNINSTALL_ZIP_OUT="$PROJECT_DIR/build/uninstall_${CARPLAY_BUILD_STAMP}.zip"
 LOGGING_ZIP_OUT="$PROJECT_DIR/build/logging_${CARPLAY_BUILD_STAMP}.zip"
+CLUSTERDUMP_ZIP_OUT="$PROJECT_DIR/build/clusterdump_${CARPLAY_BUILD_STAMP}.zip"
 PKG="$OUT/install"
 MOD="$PKG/mod"
 UPKG="$OUT/uninstall"
 UMOD="$UPKG/mod"
 LPKG="$OUT/logging"
 LMOD="$LPKG/mod"
+CPKG="$OUT/clusterdump"
+CMOD="$CPKG/mod"
 ROOT="$MOD/carplay/root"
 HOOKS="$ROOT/mnt/app/root/hooks"
 SI="$PROJECT_DIR/deploy/smartphone_integrator"
 
 # Fail before replacing an existing output if any reviewed network resource changed.
 python3 "$PROJECT_DIR/scripts/network_patcher.py" status > /dev/null
-rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
+rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT" "$CLUSTERDUMP_ZIP_OUT"
 mkdir -p "$HOOKS" "$ROOT/mnt/app/eso/hmi/lsd/jars" "$ROOT/mnt/app/eso/hmi/lsd/images/HMIEarlyAppsEvoHigh"
 
 cp "$PROJECT_DIR/install_MoreIncredibleBash/mod/custom.sh" "$PROJECT_DIR/install_MoreIncredibleBash/mod/command.sh" "$MOD/"
@@ -127,6 +131,16 @@ cp "$PROJECT_DIR/wireless/integration/rc_local_manage.sh" "$UMOD/carplay/"
 chmod 755 "$UMOD/custom.sh" "$UMOD/command.sh" "$UMOD/carplay/rc_local_manage.sh"
 cp "$PROJECT_DIR/logging_MoreIncredibleBash/mod/"{command,custom}.sh "$LMOD/"
 chmod 755 "$LMOD/custom.sh" "$LMOD/command.sh"
+# dmdt flush shim: the installer's cluster gate reads window 33 through it (dmdt _exit()s
+# without flushing redirected output), and the cluster dump preloads it for every dmdt query.
+DMDT_SHIM="$PROJECT_DIR/build/libdmdt_flush.so"
+[ -f "$DMDT_SHIM" ] || { echo "error: missing $DMDT_SHIM (scripts/build_renderers.sh)" >&2; exit 1; }
+cp "$DMDT_SHIM" "$MOD/carplay/libdmdt_flush.so"
+mkdir -p "$CMOD"
+cp "$PROJECT_DIR/clusterdump_MoreIncredibleBash/mod/"{command,custom}.sh "$CMOD/"
+cp "$DMDT_SHIM" "$CMOD/libdmdt_flush.so"
+chmod 755 "$CMOD/custom.sh" "$CMOD/command.sh"
+chmod 644 "$MOD/carplay/libdmdt_flush.so" "$CMOD/libdmdt_flush.so"
 
 # Wireless CarPlay stack stays OUTSIDE root/manifest and patches THIS unit's own btstack + SI
 # dynamically on-device (firmware-agnostic across US/ER/JP/etc.; unsupported trains stay wired).
@@ -239,14 +253,16 @@ EOF
 
 # Flat M.I.B. archives: mod/ sits directly at each ZIP root so extracting onto
 # the SD card root works without stripping an extra wrapper folder.
-rm -f "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
+rm -f "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT" "$CLUSTERDUMP_ZIP_OUT"
 ( cd "$PKG"  && COPYFILE_DISABLE=1 zip -qrX "$ZIP_OUT" mod )
 ( cd "$UPKG" && COPYFILE_DISABLE=1 zip -qrX "$UNINSTALL_ZIP_OUT" mod )
 ( cd "$LPKG" && COPYFILE_DISABLE=1 zip -qrX "$LOGGING_ZIP_OUT" mod )
+( cd "$CPKG" && COPYFILE_DISABLE=1 zip -qrX "$CLUSTERDUMP_ZIP_OUT" mod )
 
 echo "Built $BUILD_HUMAN from $GIT_REV$GIT_DIRTY, audio: yes, wireless: yes"
 ( cd "$PKG" && find . -type f | sort )
-echo "Staged:        build/release/{install,uninstall,logging}/mod"
+echo "Staged:        build/release/{install,uninstall,logging,clusterdump}/mod"
 echo "Install zip:   build/$(basename "$ZIP_OUT")  (extract mod/ onto M.I.B. SD card root)"
 echo "Uninstall zip: build/$(basename "$UNINSTALL_ZIP_OUT")"
 echo "Logging zip:   build/$(basename "$LOGGING_ZIP_OUT")"
+echo "Cluster dump:  build/$(basename "$CLUSTERDUMP_ZIP_OUT")"

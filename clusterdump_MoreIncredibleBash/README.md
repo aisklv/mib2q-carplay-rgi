@@ -13,8 +13,12 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 
 ## Run it
 
-1. Copy this folder's `mod` to the root of your M.I.B. SD card (it replaces `mod/custom.sh`
-   and `mod/command.sh`; copy the CarPlay installer again before installing the mod later).
+1. Take `clusterdump_<stamp>.zip` from a release (or `build/` after `make build`) and copy its
+   `mod` to the root of your M.I.B. SD card (it replaces `mod/custom.sh` and `mod/command.sh`;
+   copy the CarPlay installer again before installing the mod later). The zip adds
+   `libdmdt_flush.so`: `dmdt` drops its report when the output goes to a file, and the shim
+   keeps it. A plain copy of this folder from the repository works too, but `dmdt_*.txt` may
+   then be empty (`info.txt` says so).
 2. Park, ignition on. Start the stock navigation **without** a route and show the map on
    the cluster. Open the Green Engineering Menu → **m.i.b. → Advanced Settings → Run Custom
    Script** (**Run individual script** on M.I.B. V3.7.1 and older). Wait for `DONE`
@@ -29,7 +33,7 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 
 | File | Content |
 | --- | --- |
-| `info.txt` | run number, unit clock, cluster map mode (FPK / MOST / none) |
+| `info.txt` | run number, unit clock, cluster map mode (FPK / MOST / none), whether the dmdt shim was used, and `EMPTY` for any dmdt report that came back empty |
 | `dmdt_gs.txt`, `dmdt_gd.txt`, `dmdt_gc.txt` | displays and resolutions, displayables, contexts |
 | `screen_0.png`, `screen_1.png`, `screen_4.png` | what the DisplayManager draws for the centre screen and the cluster |
 | `cluster_coding.txt`, `hmi_ls.txt` | cluster coding and the map flag files |
@@ -50,8 +54,11 @@ copying), never with `dc`/`sc`/`sb`/`dm`. Each command is stopped after 15 s.
 навигации («Top-Kombi», карта идёт по MOST). Дампы нужны для доработки: вывод карты CarPlay
 на такую приборку **ещё в разработке и в установщике пока нет**. На блоке ничего не меняется.
 
-1. Скопируйте папку `mod` отсюда в корень SD-карты с M.I.B. (`mod/custom.sh` и
-   `mod/command.sh` заменятся; перед установкой мода скопируйте установщик заново).
+1. Возьмите `clusterdump_<stamp>.zip` из релиза (или из `build/` после `make build`) и скопируйте
+   его папку `mod` в корень SD-карты с M.I.B. (`mod/custom.sh` и `mod/command.sh` заменятся;
+   перед установкой мода скопируйте установщик заново). В архиве есть `libdmdt_flush.so`: без
+   него `dmdt` теряет вывод в файл. Папку прямо из репозитория тоже можно взять, но тогда
+   `dmdt_*.txt` могут оказаться пустыми (это будет отмечено в `info.txt`).
 2. Машина стоит, зажигание включено. Запустите штатную навигацию **без** маршрута, выведите
    карту на приборку. Инженерное меню → **m.i.b. → Advanced Settings → Run Custom Script**
    (в M.I.B. V3.7.1 и старше — **Run individual script**). Дождитесь `DONE` (1–2 мин:
