@@ -72,6 +72,10 @@ public final class AltScreenContextRaceTest {
 
         Fixture(int current, int desired) throws Exception {
             lock = field("LOCK").get(null);
+            /* The worker races below are independent of the MOST release target: pin the
+             * recorded stock state to the fixed 74 at 30 fps they were written against. */
+            field("stockClusterCtx").setInt(null, 74);
+            field("stockClusterRate").setInt(null, 30);
             apply = AltScreenModule.class.getDeclaredMethod("applySwitch", Integer.TYPE, IDisplayManager.class);
             apply.setAccessible(true);
             display.current = current;

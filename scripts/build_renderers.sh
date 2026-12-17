@@ -8,7 +8,7 @@
 #   ./scripts/build_renderers.sh            # build both renderers
 #   ./scripts/build_renderers.sh grid       # maneuver_render with -DCR_DEBUG_GRID
 #
-# Outputs: build/maneuver_render, build/altscreen_render.
+# Outputs: build/maneuver_render, build/altscreen_render, build/libdmdt_flush.so.
 #
 # BSP note: libscreen / libEGL / libGLESv2 / libOmxCore export their client API only
 # on the unit (generic SDP lacks them).  We synthesize IMPORT STUBS (symbol names,
@@ -38,7 +38,8 @@ echo "=== Cluster Renderer Build (Docker $IMG) ==="
 DOCKER_USER_ARGS=()
 DOCKER_UID="$(resolve_docker_build_user)"
 [ -n "$DOCKER_UID" ] && DOCKER_USER_ARGS=(--user "$DOCKER_UID")
-rm -f "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$PROJECT_DIR/build/libmaneuver_scene.a"
+rm -f "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$PROJECT_DIR/build/libmaneuver_scene.a" \
+      "$PROJECT_DIR/build/libdmdt_flush.so"
 
 docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" -v "$PROJECT_DIR":/src "$IMG" bash -c '
   set -e
@@ -98,8 +99,17 @@ docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" -v "$PROJECT_DIR
       -l:libEGL.so.1 -l:libGLESv2.so.1 -lsocket -lm
   echo "  built build/altscreen_render"
 
+  echo "--- libdmdt_flush.so (dmdt LD_PRELOAD shim for the installer and the cluster dump) ---"
+  $CC -O2 -std=gnu99 -Wall -Wextra -Werror -shared -fPIC \
+      /src/tools/dmdt_flush/dmdt_flush.c -o /src/build/libdmdt_flush.so
+  # Exactly one export, _exit; nothing else may leak into dmdt.
+  exports=$(arm-unknown-nto-qnx6.5.0eabi-nm -D --defined-only /src/build/libdmdt_flush.so \
+      | awk "\$2 ~ /^[TW]$/ { print \$3 }" | grep -v -E "^(_init|_fini|_btext|_etext|_edata|_end|__bss_start)$" | sort | tr "\n" " ")
+  echo "  libdmdt_flush.so exports: $exports"
+  [ "$exports" = "_exit " ] || { echo "unexpected libdmdt_flush.so exports: $exports"; exit 1; }
+
   echo "--- verify (ARM ELF, no emutls) ---"
-  for b in maneuver_render altscreen_render; do
+  for b in maneuver_render altscreen_render libdmdt_flush.so; do
     B=/src/build/$b
     m=$(arm-unknown-nto-qnx6.5.0eabi-readelf -h "$B" | awk -F: "/Machine/{print \$2}" | tr -d " ")
     e=$(arm-unknown-nto-qnx6.5.0eabi-nm "$B" 2>/dev/null | grep -ci emutls || true)
@@ -110,4 +120,4 @@ docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" -v "$PROJECT_DIR
 
 echo ""
 echo "Done:"
-ls -lh "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render"
+ls -lh "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$PROJECT_DIR/build/libdmdt_flush.so"

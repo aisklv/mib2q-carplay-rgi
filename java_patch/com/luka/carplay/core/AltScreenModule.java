@@ -7,6 +7,11 @@
  * Takeover waits for the renderer's first
  * posted PRISM/video frame; ownership intent still starts immediately. Disconnect restores 74.
  *
+ * Top-Kombi (map over MOST, sysConst(541) != 2): the encoder shows only a context's first
+ * displayable, so CarPlay stays in 81 = {99} with or without guidance, never 80/82; the encoder
+ * runs at stock's 10 fps; stock rate writes are held off while CarPlay owns the cluster; and a
+ * release restores the last stock context and rate instead of 74 (fallback 72 = {33}).
+ *
  * The CarPlay supervisor keeps both renderers alive for the dio_manager generation, so windows
  * 98/99 exist throughout the session. The only connected-session transition is 81 -> 80 after
  * BAP session start, and 80 -> 81 after VC withdraws KDK visibility when
@@ -46,7 +51,22 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     private static final int CTX_BOUNCE       = 72;   /* kombi map — never ours; forces a real ctx change */
     private static final int BOUNCE_SLEEP_MS  = 180;  /* preContextSwitchHook settle (proven driver) */
     private static final long CONTEXT_RECONCILE_MS = 250L;
-    private static final int CLUSTER_FPS      = 30;   /* MOST cluster encoder rate (unused on direct-LVDS FPK) */
+    /* MOST cluster encoder rate while CarPlay owns it (never written on direct-LVDS FPK).  Stock
+     * CombiMapController runs a MOST cluster at FPS_FULL = 10 (reduced 1, off 0); start there until
+     * the encoder's CPU time and the cluster picture have been checked on a Top-Kombi car. */
+    private static final int CLUSTER_FPS      = 10;
+    /* Car-test knob for that rate: one decimal integer 1..30 (the phone sends at most 30) in this
+     * file, e.g. `echo 20 > /mnt/persist/carplay/cluster_fps`.  Read at every MOST takeover, so a
+     * new value applies from the next CarPlay connection without a reboot; delete the file to go
+     * back to CLUSTER_FPS.  Missing, unreadable or out-of-range content means CLUSTER_FPS. */
+    private static final String MOST_FPS_FILE = "/mnt/persist/carplay/cluster_fps";
+    private static final int MOST_FPS_MAX = 30;
+    private static volatile String mostFpsPath = MOST_FPS_FILE;   /* tests redirect it */
+    /* MOST release: the last stock terminal-1 context/rate DisplayManagerMIB2High recorded.  Ctx 74
+     * starts with the KDK maneuver (20), which the MOST encoder would capture alone, so without a
+     * recorded stock context the release falls back to the stock map context 72 = {33}. */
+    private static final int CTX_MOST_STOCK_FALLBACK = 72;
+    private static final int MOST_STOCK_FPS_DEFAULT = 10;
     private static final int KOMBI_TYPE_G24   = 4;
     private static final int SYSCONST_KOMBI_VARIANT = 541;
     private static final int KOMBI_KDK_VIA_DISPLAYABLES = 2; /* A5/B9 FPK: direct LVDS2, stock never calls setUpdateRate */
@@ -80,7 +100,60 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * which loops isoTX2/Venc1 open/close ~20x/s and triggers Qualcomm videoCore VCD_HWTimeoutHandler
      * deadlock when altscreen_render opens Vdec2. Default true preserves MOST + unit tests. */
     private static volatile boolean useMostEncoderRate = true;
+    /* Last terminal-1 context and encoder rate requested by stock code (not by our worker). */
+    private static volatile int stockClusterCtx = -1;
+    private static volatile int stockClusterRate = MOST_STOCK_FPS_DEFAULT;
     private boolean enabled;
+
+    /** DisplayManagerMIB2High: a stock (non-worker) terminal-1 context request, applied or blocked. */
+    public static void noteStockClusterContext(int ctx) {
+        if (ctx >= 0 && ctx < CTX_CLUSTER) stockClusterCtx = ctx;
+    }
+
+    /** DisplayManagerMIB2High: a stock (non-worker) terminal-1 encoder rate, applied or blocked. */
+    public static void noteStockClusterRate(int rate) {
+        if (rate >= 0 && rate <= 60) stockClusterRate = rate;
+    }
+
+    /** True while CarPlay's map owns a MOST cluster: stock encoder-rate writes must not reach it. */
+    public static boolean ownsMostClusterRate() {
+        return useMostEncoderRate && isConnected();
+    }
+
+    /** MOST encoder rate for a CarPlay takeover: the trial file's value, else CLUSTER_FPS.
+     *  WARN-level, because the production log threshold is WARN and a trial must be visible. */
+    static int mostClusterFps() {
+        String path = mostFpsPath;
+        java.io.File file = new java.io.File(path);
+        if (!file.isFile()) return CLUSTER_FPS;
+        java.io.FileInputStream in = null;
+        String text = null;
+        try {
+            in = new java.io.FileInputStream(file);
+            byte[] buf = new byte[16];
+            int n = in.read(buf);
+            text = n > 0 ? new String(buf, 0, n, "US-ASCII").trim() : "";
+            int fps = Integer.parseInt(text);
+            if (fps >= 1 && fps <= MOST_FPS_MAX) {
+                Log.w(TAG, "MOST cluster rate " + fps + " fps from " + path);
+                return fps;
+            }
+        } catch (Throwable t) {
+            /* unreadable or not a number: fall through to the default */
+        } finally {
+            if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
+        }
+        Log.w(TAG, "ignoring " + path + " (\"" + text + "\", want 1.." + MOST_FPS_MAX
+            + "); MOST cluster rate " + CLUSTER_FPS + " fps");
+        return CLUSTER_FPS;
+    }
+
+    /** The physical context a release writes for the logical stock target 74. */
+    private static int physicalStockContext() {
+        if (!useMostEncoderRate) return CTX_STOCK_CLUSTER;
+        int ctx = stockClusterCtx;
+        return (ctx >= 0 && ctx < CTX_CLUSTER) ? ctx : CTX_MOST_STOCK_FALLBACK;
+    }
 
     /**
      * Consume the instrument-cluster MapScale step generated by the steering-wheel
@@ -124,9 +197,12 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
      * terminal 1 to the stock map (worker then thinks it still owns ctx → stuck).  Intent-based pin
      * closes that window from t0. */
     public static boolean isConnected() {
+        /* MOST has no ctx 82 (the encoder shows one displayable, so no maneuver over the stock
+         * map): with Maps on Cluster off, stock keeps terminal 1 even during guidance. */
         return platformSupported
             && (connected || videoAvailable)
-            && (com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled() || navActive);
+            && (com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
+                || (navActive && !useMostEncoderRate));
     }
 
     /** DisplayManagerMIB2High uses this to distinguish our serialized 72/80/81/74
@@ -339,6 +415,10 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                 && sessionActive;
             if (!sessionActive) {
                 desiredCtx = CTX_STOCK_CLUSTER;
+            } else if (useMostEncoderRate) {
+                /* MOST: only the first displayable reaches the cluster, so the maneuver/backing
+                 * planes of 80/82 cannot be shown; the phone's own turn card is in the map. */
+                desiredCtx = ownClusterMap ? CTX_CLUSTER_MAP : CTX_STOCK_CLUSTER;
             } else if (ownClusterMap) {
                 desiredCtx = navActive ? CTX_CLUSTER : CTX_CLUSTER_MAP;
             } else {
@@ -703,7 +783,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                 }
                 if (stillValid) {
                     if (useMostEncoderRate) {
-                        d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                        d.setUpdateRate(TERMINAL_CLUSTER, mostClusterFps());
                     }
                     com.luka.carplay.cluster.ClusterLayerController.reapply();
                 }
@@ -713,12 +793,17 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                  * switches the hardware planes and setUpdateRate() must stay untouched so the
                  * unused MOST encoder never wakes and storms videoCore/isoTX2. */
                 if (useMostEncoderRate) {
+                    /* Hand back what stock last asked for (recorded while it was blocked). */
+                    int stockCtx = physicalStockContext();
+                    int stockRate = stockClusterRate;
                     d.setUpdateRate(TERMINAL_CLUSTER, 0);
                     try {
-                        d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
+                        d.switchContext(stockCtx, TERMINAL_CLUSTER, null);
                     } finally {
-                        d.setUpdateRate(TERMINAL_CLUSTER, CLUSTER_FPS);
+                        d.setUpdateRate(TERMINAL_CLUSTER, stockRate);
                     }
+                    if (stockCtx != CTX_STOCK_CLUSTER)
+                        Log.i(TAG, "MOST release -> stock ctx " + stockCtx + " rate " + stockRate);
                 } else {
                     d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
                 }

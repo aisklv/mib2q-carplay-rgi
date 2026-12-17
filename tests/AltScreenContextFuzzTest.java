@@ -83,7 +83,7 @@ public final class AltScreenContextFuzzTest {
                 if (context == target) acknowledged = true;
             } else if ("setUpdateRate".equals(name)) {
                 int next = ((Integer) args[1]).intValue();
-                if ((fault == 3 && next == 30) || (fault == 4 && next == 0)) fail();
+                if ((fault == 3 && next != 0) || (fault == 4 && next == 0)) fail();   /* 3: an active rate (10 takeover, 30 stock) */
                 rate = next;
             } else if ("getCurrentContextID".equals(name)) return Integer.valueOf(current);
             return null;
@@ -132,7 +132,8 @@ public final class AltScreenContextFuzzTest {
         }
         apply(module, desired, recovery.manager);
         check(CURRENT.getInt(null) == desired && ACTIVE.getBoolean(null) == (desired != 74), "recovery did not converge");
-        check(recovery.current == desired && recovery.rate == 30, "recovery failed physical context/FPS");
+        check(recovery.current == desired && recovery.rate == (desired == 74 ? 30 : 10),
+            "recovery failed physical context/FPS");
     }
     private static void lifecycle(Random random, int iterations) throws Exception {
         boolean route = false, hold = false, visible = false;
@@ -168,6 +169,10 @@ public final class AltScreenContextFuzzTest {
         long seed = Long.decode(args[0]).longValue();
         int iterations = Integer.parseInt(args[1]);
         Random random = new Random(seed);
+        /* The switch cases exercise the worker's MOST-rate path against the fixed 74-at-30-fps
+         * release they were written for; the MOST release target has its own startup scenarios. */
+        field("stockClusterCtx").setInt(null, 74);
+        field("stockClusterRate").setInt(null, 30);
         int[] starts = {-1, 74, 80, 81}, targets = {74, 80, 81};
         long cases = 0;
         try {
@@ -182,6 +187,8 @@ public final class AltScreenContextFuzzTest {
                     1 + random.nextInt(2), random.nextInt(5), random.nextInt(5), random.nextBoolean(), random.nextBoolean());
                 cases++;
             }
+            /* ctx 80 (maneuver over the map) exists only on the FPK composition; MOST stays on 81. */
+            field("useMostEncoderRate").setBoolean(null, false);
             lifecycle(random, iterations);
         } catch (Throwable t) {
             System.err.println("AltScreenContextFuzzTest FAIL seed=" + seed + " completedSwitchCases=" + cases);

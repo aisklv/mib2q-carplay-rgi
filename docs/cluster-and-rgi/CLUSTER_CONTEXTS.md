@@ -16,6 +16,8 @@ The Audi cluster (LVDS2, terminal 1, 1440×542 visible) composites a set of disp
 
 Displayables: `98` is our `maneuver_render` window (Software, 328×181), `99` is the `altscreen_render` CarPlay plane, `101`/`102` are the stock 987 KDK Image backings, `20` is the stock KDK maneuver, and `33` is the stock cluster map. `[code]` (`java_patch/com/luka/carplay/cluster/ClusterLayerController.java:8-10`, `maneuver_render/protocol.h:108`)
 
+On a Top-Kombi (map over MOST, `sysConst(541) != 2`) the same ids hold other compositions, because `videoencoderservice` captures only a context's first displayable and 101/102 are never created there: `80 = 81 = {99}`, `82 = {33}`. `AltScreenModule` stays in 81 with or without guidance, runs the encoder at stock's 10 fps (car-trial override: `/mnt/persist/carplay/cluster_fps`, 1–30, read at each takeover), holds stock `setUpdateRate` writes off while it owns the cluster, and on release restores the last stock context and rate (fallback 72 at 10 fps) instead of 74. Not car-tested; see [Top-Kombi over MOST](TOP_KOMBI_MOST.md). `[code]` (`DisplayManagerMIB2High.defineContexts`, `.setUpdateRate`; `AltScreenModule.republish`, `.applySwitch`)
+
 On G24 (`kombiType == 4`) there is no ctx 80/81. `AltScreenModule.start()` disables itself there. `[code]` (`java_patch/com/luka/carplay/core/AltScreenModule.java:119-122`, `:386-390`)
 
 ## ⚠️ Displayable 103 is not creatable, so reuse 101/102

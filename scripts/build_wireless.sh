@@ -37,7 +37,7 @@ SI_S2_OUT="$PROJECT_DIR/build/si-wireless-stage2"
 mkdir -p "$SI_S2_OUT"
 rm -f "$SI_S2_OUT/si_startup"
 docker run --rm --platform=linux/amd64 \
-    "${DOCKER_USER_ARGS[@]}" \
+    ${DOCKER_USER_ARGS[@]+"${DOCKER_USER_ARGS[@]}"} \
     -v "$PROJECT_DIR":/src -w /src "$IMG" \
     arm-unknown-nto-qnx6.5.0eabi-gcc -std=c99 -Os -Wall -Wextra -Werror \
     -DSI_STARTUP_DIR='"/mnt/app/root/si-wireless"' \

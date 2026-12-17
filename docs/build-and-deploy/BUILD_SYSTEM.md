@@ -29,7 +29,7 @@ The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) expo
 
 ## 🍎 Building and testing on macOS
 
-`scripts/build_release_macos.sh` is the one-step release build on an Apple Silicon Mac. It checks the host tools and names the missing ones. If an image is absent, it builds `:8.5` and `:8.5-rust` from `../qnx65-armv7-toolchain` (or `QNX_TOOLCHAIN_DIR`) and then runs `scripts/prepare_install.sh`. It also checks that both zips open. Under amd64 emulation an image build sometimes drops with `error reading from server: EOF`; the script retries once.
+`scripts/build_release_macos.sh` is the one-step release build on an Apple Silicon Mac. It checks the host tools and names the missing ones. If an image is absent, it builds `:8.5` and `:8.5-rust` from `../qnx65-armv7-toolchain` (or `QNX_TOOLCHAIN_DIR`) and then runs `scripts/prepare_install.sh`. It then checks that the newest install, uninstall and logging zips open. Under amd64 emulation an image build sometimes drops with `error reading from server: EOF`; the script retries once.
 
 | Host tool | Why | Install |
 |---|---|---|
@@ -54,7 +54,7 @@ Installer tests run against real firmware. `scripts/unpack_firmware.sh <update.7
 | Script | Input | Output | Notes |
 |---|---|---|---|
 | `Makefile` | — | — | Convenience entrypoint (`make build`, `make pack`, `make hook`, `make java`, `make renderers`, `make wireless`, `make test`, `make test-fast`). |
-| `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
+| `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip`, `build/clusterdump_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
 | `scripts/build_wireless.sh` | Wireless components and the shared hook | Wireless daemon, SI adapter, launcher, helpers and unified hook under their respective build directories | The unified hook and APAC library are written to `build/wireless/`. |
 | `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio hook build (`HOOK_WIRELESS=1` by default; `scripts/build_hook_wireless.sh` is an alias). Set `HOOK_WIRELESS=0` for a wired-only dev build in `build/unprotected/`. |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |

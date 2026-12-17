@@ -21,6 +21,7 @@ SUITES = {
     "command_reversal": ["tests/altscreen_command_reversal_test.c"],
     "command_age": ["tests/altscreen_command_age_test.c"],
     "command_refresh": ["tests/altscreen_command_refresh_test.c"],
+    "command_night": ["tests/altscreen_command_night_test.c"],
     "wire": ["tests/altscreen_wire_test.c", "altscreen_render/frame_io.c"],
     "control_wire": ["tests/altscreen_control_wire_test.c"],
     "policy": ["tests/altscreen_policy_test.c"],
@@ -28,6 +29,7 @@ SUITES = {
     "recovery": ["tests/altscreen_recovery_test.c"],
     "health_wire": ["tests/altscreen_health_wire_test.c"],
     "negotiation": ["tests/altscreen_negotiation_test.c"],
+    "geometry": ["tests/altscreen_cluster_geometry_test.c"],
     "idle_clock": ["tests/altscreen_idle_clock_test.c"],
     "control": ["tests/altscreen_control_test.c", "altscreen_render/frame_io.c"],
     "deadline": ["tests/altscreen_deadline_test.c"],
@@ -208,7 +210,8 @@ def compiler_flags(sanitizer):
 
 
 def suite_flags(name):
-    if name in ("command_worker", "command_reversal", "command_age", "command_refresh"):
+    if name in ("command_worker", "command_reversal", "command_age", "command_refresh",
+                "command_night"):
         strip = (
             "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
         )
@@ -241,7 +244,8 @@ def run_suite(name, out, compiler, sanitizer):
         + compiler_flags(sanitizer)
         + suite_flags(name)
         + SUITES[name]
-        + (["-ldl"] if name in ("command_worker", "command_reversal", "command_age", "command_refresh") else [])
+        + (["-ldl"] if name in ("command_worker", "command_reversal", "command_age", "command_refresh",
+                                "command_night") else [])
         + ["-lpthread", "-lm", "-o", str(exe)],
         log,
     )

@@ -114,6 +114,7 @@ Implementation rules to preserve when changing MHI2Q CarPlay. Detailed derivatio
 - Don't switch the altScreen advert off to fix a cluster flap — production ships it ON.
 - `AltScreenModule` is the single cluster-context writer; the stock view-mode chain is dead on FPK.
 - `setActiveDisplayable` / encoder re-point fires only on a context CHANGE.
+- On a MOST cluster the encoder shows only a context's FIRST displayable — keep 99 first, never 98/101/102. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - KSS rejects MOST InfoStates=6 — patch KSSApplication @0x108F42C, or use the LVDS-map path.
 - Don't try to block the VC side drawers from the HU. [Reference](cluster-and-rgi/VC_FPK_STATE_MACHINE.md).
 - Don't force KDK opacity from the phone's target View or a timer. [Reference](cluster-and-rgi/KDK_GEOMETRY_AND_ANIMATION.md).

@@ -132,7 +132,7 @@ JAVAC -encoding UTF-8 \
     -d "$TEST_DIR/nav-init" \
     "$PROJECT_DIR/tests/AltScreenStartupTest.java" \
     "$PROJECT_DIR/tests/AltScreenContextRaceTest.java"
-for scenario in cold warm stop bounce-loss fpk-no-rate; do
+for scenario in cold warm stop bounce-loss fpk-no-rate most-fallback most-recorded most-fps-file most-fps-bad; do
     JAVA \
         -cp "$TEST_DIR/nav-init:$PROJECT_DIR/build/carplay_hook.jar:$STOCK_JAR" \
         com.luka.carplay.core.AltScreenStartupTest "$scenario"
