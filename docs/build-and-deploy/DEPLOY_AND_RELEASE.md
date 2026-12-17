@@ -41,6 +41,8 @@ The installer reads the E2P train before replacing any payload file. An unreadab
 
 For 5.1 / 5.1.2 and UpMix, `gate_audio` writes a single `AUDIO_AMP_MODE` (`stock`, `internal`, `external`, or `external_512`) into `/mnt/app/root/hooks/carplay.env`: external amplifier coding + `deva` selects `external` (6ch 5.1); external coding + `/HBpersistence/SWDL/amp_512` (installed by [amp_upgrade_SWUP](../../amp_upgrade_SWUP/README.txt)) atomically stages and activates the paired `deva_512` + `acdb_512` patches and selects `external_512` (8ch 5.1.2 Dolby Atmos); internal coding selects `internal` (stereo music with 48 kHz nav / 24 kHz voice rate upgrades). [Amplifier support](../audio/ODIS_AMP_MAPPING.md#external-amplifier-support)
 
+`gate_cluster` writes the cluster panel into the same file: `CLUSTER_KIND=vc` for a Virtual Cockpit (`/mnt/app/eso/hmi/enableKombiMapFPK`) or no coded cluster map, `CLUSTER_KIND=most` for a Top-Kombi (`enableKombiMapMOST`). For `most` it also writes `CLUSTER_MAP_SIZE`, the stock cluster map window 33, taken from `mod/cluster_map_size.txt` on the card (`WxH`, e.g. `800x480`) if present, else from `dmdt gd`, else from the previous install; odd sizes are rounded down to even, and an unknown size is a loud warning (show the stock map on the cluster and install again). Hand-edited `CLUSTER_SAFE` / `CLUSTER_PHYS` lines survive a reinstall on a Top-Kombi. Not car-tested; see [Top-Kombi over MOST](../cluster-and-rgi/TOP_KOMBI_MOST.md). **[code]**
+
 Extract `install_<stamp>.zip` and copy its `mod/` folder to the root of the M.I.B. card. The folder already contains `mod/carplay/`, its manifest, and the payloads listed above.
 
 To install, run the M.I.B. custom-script entry with CarPlay disconnected. Its name depends on the M.I.B. build:

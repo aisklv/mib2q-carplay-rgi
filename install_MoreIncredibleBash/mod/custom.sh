@@ -274,6 +274,119 @@ gate_audio() {
     chmod 644 "$tmp" && mv -f "$tmp" "$ENV_FILE" || { rm -f "$tmp"; echo "FAILED activate $ENV_FILE"; return 1; }
 }
 
+# ---- Cluster panel -> carplay.env (docs/cluster-and-rgi/TOP_KOMBI_MOST.md) ---
+# vc:   Virtual Cockpit (enableKombiMapFPK), or no cluster map coded at all.
+# most: analog Top-Kombi whose colour display gets the stock map over MOST
+#       (enableKombiMapMOST).  The phone must then be asked for the size of the stock
+#       cluster map window 33, taken from, in this order:
+#         1. <card>/mod/cluster_map_size.txt  "WxH" - the owner's word wins
+#         2. the display manager (dmdt gd), which lists 33 once the cluster has shown
+#            the stock map since boot
+#         3. the previous install's CLUSTER_MAP_SIZE
+#       Odd sizes are rounded down to even (H.264).  CLUSTER_SAFE / CLUSTER_PHYS lines
+#       edited by hand survive a reinstall.
+CLUSTER_HMI_DIR=/mnt/app/eso/hmi
+DMDT_BIN=/mnt/app/eso/bin/apps/dmdt
+CLUSTER_DMDT_LIMIT=10
+
+# cluster_size_norm "WxH": prints the even, in-range "WxH" or nothing.
+cluster_size_norm() {
+    case $1 in
+        [0-9]*x[0-9]*) ;;
+        *) return 0 ;;
+    esac
+    cw=${1%%x*}; ch=${1#*x}
+    case $cw$ch in *[!0-9]*) return 0 ;; esac
+    while :; do case $cw in 0?*) cw=${cw#0} ;; *) break ;; esac; done   # 0800 is octal to ksh
+    while :; do case $ch in 0?*) ch=${ch#0} ;; *) break ;; esac; done
+    [ ${#cw} -le 4 ] && [ ${#ch} -le 4 ] || return 0
+    cw=$(( cw - cw % 2 )); ch=$(( ch - ch % 2 ))
+    [ "$cw" -ge 160 ] && [ "$cw" -le 1920 ] && [ "$ch" -ge 96 ] && [ "$ch" -le 1080 ] || return 0
+    echo "${cw}x$ch"
+}
+
+# cluster_window_from_dm: "WxH" of displayable 33 as dmdt gd lists it, or nothing.
+# dmdt _exit()s without flushing stdio, so its output into a file is lost unless the
+# flush shim (libdmdt_flush.so, shipped beside this script) is preloaded.
+cluster_window_from_dm() {
+    [ -x "$DMDT_BIN" ] || return 0
+    out=/tmp/carplay_dmdt_gd.$$
+    shim=$RES/libdmdt_flush.so
+    rm -f "$out"
+    (
+        [ -f "$shim" ] && export LD_PRELOAD="$shim"
+        export LD_LIBRARY_PATH=/eso/lib:/lib:/usr/lib IPL_CONFIG_DIR=/etc/eso/production
+        exec "$DMDT_BIN" gd
+    ) > "$out" 2>&1 &
+    pid=$!; waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$CLUSTER_DMDT_LIMIT" ]; then kill "$pid" 2>/dev/null; break; fi
+        sleep 1; waited=$((waited+1))
+    done
+    wait "$pid" 2>/dev/null
+    # One line per displayable: the id first, the size as "W x H" or "WxH" somewhere after it.
+    awk '$1 == 33 {
+        for (i = 2; i <= NF; i++) {
+            if ($i == "x" && i > 2 && i < NF) { print $(i - 1) "x" $(i + 1); exit }
+            if ($i ~ /^[0-9]+x[0-9]+$/) { print $i; exit }
+        }
+    }' "$out" 2>/dev/null
+    rm -f "$out"
+}
+
+gate_cluster() {
+    kind=vc; size=; from=
+    safe=${PREV_CLUSTER_SAFE:-}; phys=${PREV_CLUSTER_PHYS:-}
+    if [ -e "$CLUSTER_HMI_DIR/enableKombiMapMOST" ]; then
+        kind=most
+        if [ -f "$D/cluster_map_size.txt" ]; then
+            size=$(cluster_size_norm "$(sed -n 1p "$D/cluster_map_size.txt" | tr X x | tr -cd '0-9x')")
+            [ -n "$size" ] && from="cluster_map_size.txt on the card" ||
+                echo "  WARN cluster_map_size.txt does not hold WxH (e.g. 800x480) - ignored"
+        fi
+        if [ -z "$size" ]; then
+            dm=$(cluster_window_from_dm)
+            size=$(cluster_size_norm "$dm")
+            [ -n "$size" ] && from="display manager window 33 ($dm)"
+        fi
+        if [ -z "$size" ]; then
+            size=$(cluster_size_norm "${PREV_CLUSTER_MAP_SIZE:-}")
+            [ -n "$size" ] && from="previous install"
+        fi
+        if [ -n "$size" ]; then
+            echo "  Cluster: Top-Kombi over MOST, map window $size (from the $from) -> CLUSTER_KIND=most"
+        else
+            echo "  WARN Cluster: Top-Kombi over MOST, but the map window size is unknown."
+            echo "       CarPlay's cluster map would arrive in the wrong shape. Show the stock"
+            echo "       navigation map on the cluster, then run this install again, or put"
+            echo "       the size in mod/cluster_map_size.txt on the card (e.g. 800x480)."
+        fi
+    elif [ -e "$CLUSTER_HMI_DIR/enableKombiMapFPK" ]; then
+        echo "  Cluster: Virtual Cockpit (FPK) -> CLUSTER_KIND=vc"
+        safe=; phys=
+    else
+        echo "  Cluster: no cluster map coded -> CLUSTER_KIND=vc"
+        safe=; phys=
+    fi
+    [ -f "$ENV_FILE" ] || { echo "  WARN no $ENV_FILE to update the cluster panel"; return 0; }
+    tmp=$ENV_FILE.carplay-new.$$
+    : > "$tmp" || { echo "FAILED create $tmp"; return 1; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            "export CLUSTER_KIND="*) line="export CLUSTER_KIND=$kind" ;;
+            "export CLUSTER_MAP_SIZE="*) line="export CLUSTER_MAP_SIZE=$size" ;;
+            "export CLUSTER_SAFE="*) line="export CLUSTER_SAFE=$safe" ;;
+            "export CLUSTER_PHYS="*) line="export CLUSTER_PHYS=$phys" ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$ENV_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+    for key in CLUSTER_KIND CLUSTER_MAP_SIZE CLUSTER_SAFE CLUSTER_PHYS; do
+        [ "$(grep -c "^export $key=" "$tmp")" = 1 ] ||
+            { rm -f "$tmp"; echo "FAILED: missing $key in $ENV_FILE"; return 1; }
+    done
+    chmod 644 "$tmp" && mv -f "$tmp" "$ENV_FILE" || { rm -f "$tmp"; echo "FAILED activate $ENV_FILE"; return 1; }
+}
+
 # ---- Unified binary patch helper (binpatch.py) -------------------------------
 # Checks live $dst first so a firmware update (SWDL) that replaced $dst is never
 # downgraded by a stale .carplay-stock. When live $dst is our own previous patch
@@ -1180,6 +1293,13 @@ EOF
     if [ -f "$ENV_FILE" ]; then
         PREV_AMP_MODE=$(sed -n 's/^export AUDIO_AMP_MODE=//p' "$ENV_FILE" 2>/dev/null | head -n 1)
     fi
+    # Same for the cluster panel: the last known window size and hand-edited safe frame/mm.
+    PREV_CLUSTER_MAP_SIZE= PREV_CLUSTER_SAFE= PREV_CLUSTER_PHYS=
+    if [ -f "$ENV_FILE" ]; then
+        PREV_CLUSTER_MAP_SIZE=$(sed -n 's/^export CLUSTER_MAP_SIZE=//p' "$ENV_FILE" 2>/dev/null | head -n 1)
+        PREV_CLUSTER_SAFE=$(sed -n 's/^export CLUSTER_SAFE=\([0-9][0-9,]*\)$/\1/p' "$ENV_FILE" 2>/dev/null | head -n 1)
+        PREV_CLUSTER_PHYS=$(sed -n 's/^export CLUSTER_PHYS=\([0-9][0-9]*x[0-9][0-9]*\)$/\1/p' "$ENV_FILE" 2>/dev/null | head -n 1)
+    fi
 
     # 1. Install static owned payload files (hooks, .so, .jar, carplay.env, startup scripts).
     cd "$ROOT" || { rm -f "$LIST"; exit 1; }
@@ -1214,6 +1334,7 @@ EOF
     patch_airplay_decoder || { sync; exit 1; }
     patch_deva || { sync; exit 1; }
     gate_audio || { sync; exit 1; }
+    gate_cluster || { sync; exit 1; }
     patch_displaymanager || { sync; exit 1; }
     patch_wifi || { sync; exit 1; }
     patch_mcd || { sync; exit 1; }

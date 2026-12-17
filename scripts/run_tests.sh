@@ -539,6 +539,9 @@ sh scripts/test_install_ncm.sh
 printf '%-32s ' install_java_gate_test
 sh scripts/test_install_java_gate.sh
 
+printf '%-32s ' install_cluster_gate_test
+sh scripts/test_install_cluster_gate.sh
+
 printf '%-32s ' java_variants_link_test
 bash scripts/build_java.sh > /dev/null
 bash scripts/audit_java_variants.sh
