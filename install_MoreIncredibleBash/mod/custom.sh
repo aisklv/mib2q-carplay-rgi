@@ -305,10 +305,14 @@ cluster_size_norm() {
     echo "${cw}x$ch"
 }
 
-# cluster_window_from_dm: "WxH" of displayable 33 as dmdt gd lists it, or nothing.
-# dmdt _exit()s without flushing stdio, so its output into a file is lost unless the
-# flush shim (libdmdt_flush.so, shipped beside this script) is preloaded.
+# cluster_window_from_dm: sets DM_WINDOW to "WxH" of displayable 33 as dmdt gd lists it,
+# or empty.  dmdt _exit()s without flushing stdio, so its output into a file is lost unless
+# the flush shim (libdmdt_flush.so, shipped beside this script) is preloaded.  Called
+# directly, never inside $(...): a pdksh/mksh background job keeps the shell's saved copy
+# of a command-substitution pipe open, so a stuck child would hold the caller well past
+# the time limit.
 cluster_window_from_dm() {
+    DM_WINDOW=
     [ -x "$DMDT_BIN" ] || return 0
     out=/tmp/carplay_dmdt_gd.$$
     shim=$RES/libdmdt_flush.so
@@ -320,17 +324,21 @@ cluster_window_from_dm() {
     ) > "$out" 2>&1 &
     pid=$!; waited=0
     while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$CLUSTER_DMDT_LIMIT" ]; then kill "$pid" 2>/dev/null; break; fi
+        if [ "$waited" -ge "$CLUSTER_DMDT_LIMIT" ]; then
+            # TERM, then KILL: a process can outlive TERM while it waits on a child or IPC,
+            # and wait below must not inherit that delay.
+            kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; break
+        fi
         sleep 1; waited=$((waited+1))
     done
     wait "$pid" 2>/dev/null
     # One line per displayable: the id first, the size as "W x H" or "WxH" somewhere after it.
-    awk '$1 == 33 {
+    DM_WINDOW=$(awk '$1 == 33 {
         for (i = 2; i <= NF; i++) {
             if ($i == "x" && i > 2 && i < NF) { print $(i - 1) "x" $(i + 1); exit }
             if ($i ~ /^[0-9]+x[0-9]+$/) { print $i; exit }
         }
-    }' "$out" 2>/dev/null
+    }' "$out" 2>/dev/null)
     rm -f "$out"
 }
 
@@ -345,7 +353,8 @@ gate_cluster() {
                 echo "  WARN cluster_map_size.txt does not hold WxH (e.g. 800x480) - ignored"
         fi
         if [ -z "$size" ]; then
-            dm=$(cluster_window_from_dm)
+            cluster_window_from_dm
+            dm=$DM_WINDOW
             size=$(cluster_size_norm "$dm")
             [ -n "$size" ] && from="display manager window 33 ($dm)"
         fi

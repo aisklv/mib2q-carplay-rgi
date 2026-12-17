@@ -94,7 +94,7 @@ run() {
     stopped=0
     while kill -0 "$p" 2>/dev/null; do
         if [ "$t" -ge "$LIMIT" ]; then
-            kill "$p" 2>/dev/null
+            kill "$p" 2>/dev/null; sleep 1; kill -9 "$p" 2>/dev/null   # TERM can wait on a child
             stopped=1
             echo "(stopped after ${LIMIT}s)" >> "$f"
             break

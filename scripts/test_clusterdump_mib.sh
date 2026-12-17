@@ -49,8 +49,12 @@ for sh in $shells; do
     printf 'W altscreen cluster geometry: custom window 800x480\n' > "$T/tmp/carplay_hook.log"
     before=$(find "$T/unit" -type f | sort | xargs cksum)
     : > "$T/card/mod/libdmdt_flush.so"          # run 1: the release zip, shim beside the script
+    start=$(date +%s)
     env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
         "$sh" "$T/card/mod/custom.sh" > /dev/null || fail "$sh" "run 1"
+    # Three hanging screenshots (ts 4 sleeps 30 s) at a 2 s limit: the run must not wait them out
+    # (~35 queries at a 1 s poll take 15-45 s; waiting out the three hangs adds about 90 s).
+    [ $(( $(date +%s) - start )) -lt 75 ] || fail "$sh" "hanging dmdt held the dump $(( $(date +%s) - start ))s"
     cp "$T/log" "$T/log1"
     rm -f "$T/card/mod/libdmdt_flush.so"         # run 2: a repository copy, and gd prints nothing
     env CD_ROOT="$T/unit" CD_TMP="$T/tmp" CD_DMDT="$T/dmdt" CD_PREADER="$T/reader" CD_LIMIT=2 CD_SAMPLES=2 CD_INTERVAL=0 CD_TEST_LOG="$T/log" \
