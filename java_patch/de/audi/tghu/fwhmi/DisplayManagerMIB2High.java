@@ -186,11 +186,23 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
          *   98 = maneuver overlay (maneuver_render, transparent when idle); 99 = base (altscreen_render).
          *   Displayable 103 is NOT creatable (unregistered DSI id); 101/102 already exist as the 987
          *   Image backings, so we reuse those.  Plane geometry lives in ClusterLayerController; the
-         *   80<->81/82 switch is driven by AltScreenModule. */
+         *   80<->81/82 switch is driven by AltScreenModule.
+         *
+         * Top-Kombi (map over MOST, sysConst(541) != 2): videoencoderservice captures only the FIRST
+         * displayable of the active context (preContextSwitchHook -> setActiveDisplayable), and the
+         * 101/102 backings are never created there.  So every CarPlay context starts with the plane it
+         * must show: 80 and 81 are the CarPlay map alone, 82 the stock map alone.  AltScreenModule
+         * never selects 80/82 on MOST; they are defined so a stray switch still shows a map. */
         if (this.framework.getKombiType() != KOMBI_TYPE_G24) {
-            this.dc[CTX_CARPLAY_NAV] = new DisplayContext(CTX_CARPLAY_NAV, new int[]{98, 101, 102, 99});
-            this.dc[CTX_CARPLAY_MAP] = new DisplayContext(CTX_CARPLAY_MAP, new int[]{99});
-            this.dc[CTX_CARPLAY_STOCK_MAP_NAV] = new DisplayContext(CTX_CARPLAY_STOCK_MAP_NAV, new int[]{98, 101, 102, 33});
+            if (this.framework.getSysConst(SYSCONST_KOMBI_VARIANT) == KOMBI_KDK_VIA_DISPLAYABLES) {
+                this.dc[CTX_CARPLAY_NAV] = new DisplayContext(CTX_CARPLAY_NAV, new int[]{98, 101, 102, 99});
+                this.dc[CTX_CARPLAY_MAP] = new DisplayContext(CTX_CARPLAY_MAP, new int[]{99});
+                this.dc[CTX_CARPLAY_STOCK_MAP_NAV] = new DisplayContext(CTX_CARPLAY_STOCK_MAP_NAV, new int[]{98, 101, 102, 33});
+            } else {
+                this.dc[CTX_CARPLAY_NAV] = new DisplayContext(CTX_CARPLAY_NAV, new int[]{99});
+                this.dc[CTX_CARPLAY_MAP] = new DisplayContext(CTX_CARPLAY_MAP, new int[]{99});
+                this.dc[CTX_CARPLAY_STOCK_MAP_NAV] = new DisplayContext(CTX_CARPLAY_STOCK_MAP_NAV, new int[]{33});
+            }
         } else {
             this.defineContextsForG24();
         }
@@ -203,7 +215,9 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
         com.luka.carplay.framework.Log.w("DisplayManager",
             "cluster platform: kombiType=" + this.framework.getKombiType()
             + " sysConst(541)=" + this.framework.getSysConst(SYSCONST_KOMBI_VARIANT)
-            + " carplayCtx=" + (this.framework.getKombiType() != KOMBI_TYPE_G24 && this.dc[CTX_CARPLAY_NAV] != null));
+            + " carplayCtx=" + (this.framework.getKombiType() != KOMBI_TYPE_G24 && this.dc[CTX_CARPLAY_NAV] != null)
+            + " path=" + (this.framework.getKombiType() == KOMBI_TYPE_G24 ? "g24"
+                : this.framework.getSysConst(SYSCONST_KOMBI_VARIANT) == KOMBI_KDK_VIA_DISPLAYABLES ? "fpk" : "most"));
     }
 
     /** G24 has no separate KDK layer, so every stock context gets a "+79" twin with the KDK
@@ -316,7 +330,12 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
         /* Every stock VC screen controller eventually funnels through this method, not only
          * CombiMapController.  While CarPlay owns terminal 1, accept physical context writes only
          * from AltScreenModule's one serialized worker.  The logical FwHMI main-context still
-         * changes normally and RouteGuidance uses it to choose ctx80 vs ctx81. */
+         * changes normally and RouteGuidance uses it to choose ctx80 vs ctx81.
+         * Every stock request is still recorded: on MOST the release restores the last one. */
+        if (terminal == CLUSTER_TERMINAL
+                && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
+            com.luka.carplay.core.AltScreenModule.noteStockClusterContext(ctx);
+        }
         if (terminal == CLUSTER_TERMINAL
                 && com.luka.carplay.core.AltScreenModule.isConnected()
                 && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
@@ -345,6 +364,24 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
             this.postStatisticInfoContextGeneral(ctx, terminal);
             this.postStatisticInfoContextOpacity(ctx, terminal);
         }
+    }
+
+    /** Stock CombiMapController sets the MOST encoder rate on every navigation model update
+     *  (10 / 1 / 0 fps).  While CarPlay's map owns a MOST cluster, that would slow or stop the
+     *  CarPlay picture, so stock writes are recorded and dropped; AltScreenModule's worker restores
+     *  the last one on release.  FPK and G24 pass straight through, as before. */
+    public void setUpdateRate(int terminal, int rate) {
+        if (terminal == CLUSTER_TERMINAL
+                && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
+            com.luka.carplay.core.AltScreenModule.noteStockClusterRate(rate);
+            if (com.luka.carplay.core.AltScreenModule.ownsMostClusterRate()) {
+                this.log.log(1000000,
+                    "DisplayManager#setUpdateRate blocked stock rate %1 while CarPlay owns terminal %2 ",
+                    rate, terminal);
+                return;
+            }
+        }
+        super.setUpdateRate(terminal, rate);
     }
 
     private void postStatisticInfoContextGeneral(int ctx, int terminal) {

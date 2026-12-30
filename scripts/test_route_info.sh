@@ -62,9 +62,9 @@ CLASSPATH="$PATCH_JAR:$STOCK_JAR:$OSGI_CP"
 "$JDK_DIR/bin/java" -Xverify:none -cp "$TEST_DIR:$CLASSPATH" ClusterKdkSyncTest
 "$JDK_DIR/bin/java" -Xverify:none -cp "$TEST_DIR:$CLASSPATH" ClusterKdkBapChainTest
 "$JDK_DIR/bin/java" -Xverify:none -cp "$TEST_DIR:$CLASSPATH" ClusterKdkRendererLifecycleTest
-for stock in US_MU1316 EU_MU1329 CN_MU1003 CN_MU1301 CN_MU1404; do
+for stock in US_MU1316 EU_MU1329 CN_MU1003 CN_MU1301 CN_MU1404 EU_MU1177; do
     patch=carplay_hook.jar
-    case "$stock" in CN_*) patch=carplay_hook_cn.jar ;; esac
+    case "$stock" in CN_*) patch=carplay_hook_cn.jar ;; EU_MU1177) patch=carplay_hook_mu1177.jar ;; esac
     echo "Native BAP restoration: $stock"
     bap_cp="$TEST_DIR:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/${stock}_lsd.jar:$OSGI_CP"
     "$JDK_DIR/bin/java" -cp "$bap_cp" com.luka.carplay.rgd.NativeBapReplayTest
@@ -72,11 +72,12 @@ for stock in US_MU1316 EU_MU1329 CN_MU1003 CN_MU1301 CN_MU1404; do
     "$JDK_DIR/bin/java" -cp "$bap_cp" NativeBapStockListenerTest
 done
 
-for variant in us eu cn; do
+for variant in us eu cn mu1177; do
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) patch=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     echo "BAP shutdown regressions: $variant"
     "$JDK_DIR/bin/java" -cp "$TEST_DIR:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock" \

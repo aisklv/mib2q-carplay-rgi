@@ -82,7 +82,7 @@ grep -q "Firmware: $TRAIN (platform MHI2Q, region ER, brand AU)" "$T/log" || fai
 grep -q DONE "$T/log" || fail install "no DONE"
 grep -q "Wireless CarPlay installed" "$T/log" || fail install "wireless did not activate"
 J=$U/mnt/app/eso/hmi/lsd/jars
-[ -f "$J/carplay_hook.jar" ] && [ ! -e "$J/carplay_hook_cn.jar" ] || fail install "want only carplay_hook.jar"
+[ -f "$J/carplay_hook.jar" ] && [ ! -e "$J/carplay_hook_cn.jar" ] && [ ! -e "$J/carplay_hook_mu1177.jar" ] || fail install "want only carplay_hook.jar"
 for e in $APP_FILES; do
     f=$U/${e%%:*}; src=${e#*:}
     case ${e%%:*} in sbin/io-pkt-v6-hc) cmp -s "$f" "$src" || fail install "io-pkt-v6-hc changed"; continue ;; esac

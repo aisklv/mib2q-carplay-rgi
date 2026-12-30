@@ -31,7 +31,7 @@ JAVAC -encoding UTF-8 \
     "$PROJECT_DIR/tests/CarPlayBtProfileGuardTest.java" \
     "$PROJECT_DIR/tests/CarPlayWlanGuardTest.java" \
     "$PROJECT_DIR/tests/ObexAuthSuppressionTest.java"
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     extra_stock=""
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
@@ -42,6 +42,7 @@ for variant in us eu cn cn1301 cn1404; do
         # bundle classes referenced by host reflection (e.g. AbstractBAPDiagnosisConnectorFSG).
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar; extra_stock=":$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     stock_cp="$PROJECT_DIR/java_stock/$stock$extra_stock"
     # Real reconstructed J9 stock code uses the same isolated verifier
@@ -101,7 +102,7 @@ done
 mkdir -p "$TEST_DIR/mode-gate-stock" "$TEST_DIR/mode-gate"
 JAVAC -encoding UTF-8 -cp "$PROJECT_DIR/java_stock/US_MU1316_lsd.jar:$OSGI_CP" \
     -d "$TEST_DIR/mode-gate-stock" "$PROJECT_DIR/tests/CarPlayStartModeStockControlTest.java"
-for stock in US_MU1316_lsd.jar EU_MU1329_lsd.jar CN_MU1003_lsd.jar CN_MU1301_lsd.jar CN_MU1404_lsd.jar; do
+for stock in US_MU1316_lsd.jar EU_MU1329_lsd.jar CN_MU1003_lsd.jar CN_MU1301_lsd.jar CN_MU1404_lsd.jar EU_MU1177_lsd.jar; do
     extra_stock=""
     if [ "$stock" = "CN_MU1301_lsd.jar" ]; then
         extra_stock=":$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar"
@@ -113,7 +114,7 @@ done
 JAVAC -encoding UTF-8 \
     -cp "$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java_stock/US_MU1316_lsd.jar:$OSGI_CP" \
     -d "$TEST_DIR/mode-gate" "$PROJECT_DIR/tests/CarPlayStartModeGateTest.java"
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     extra_stock=""
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
@@ -121,6 +122,7 @@ for variant in us eu cn cn1301 cn1404; do
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar; extra_stock=":$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     echo "Start mode gate: $variant"
     JAVA -Xverify:none \
@@ -129,13 +131,14 @@ for variant in us eu cn cn1301 cn1404; do
 done
 JAVAC -encoding UTF-8 -cp "$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java_stock/US_MU1316_lsd.jar:$OSGI_CP" \
     -d "$TEST_DIR" "$PROJECT_DIR/tests/AppLinksPresetTest.java"
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) patch=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     JAVA -Xverify:none \
         -cp "$TEST_DIR:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock:$OSGI_CP" \
@@ -161,7 +164,7 @@ JAVAC -encoding UTF-8 -cp "$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java
     "$PROJECT_DIR/tests/StockPopup.java" "$PROJECT_DIR/tests/DestinationSharingTest.java"
 JAVA -cp "$TEST_DIR:$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java_stock/US_MU1316_lsd.jar" \
     com.luka.carplay.core.VehicleDataEncodingTest
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     extra_stock=""
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
@@ -169,6 +172,7 @@ for variant in us eu cn cn1301 cn1404; do
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar; extra_stock=":$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     JAVA -Xverify:none \
         -cp "$TEST_DIR:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock$extra_stock:$OSGI_CP" \
@@ -178,13 +182,14 @@ JAVAC -encoding UTF-8 -cp "$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java
     -d "$TEST_DIR" "$PROJECT_DIR/tests/UpmixSettingTest.java"
 JAVA -cp "$TEST_DIR:$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java_stock/US_MU1316_lsd.jar" \
     com.luka.carplay.core.UpmixSettingTest
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) patch=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     echo "Renderer reroute transport: $variant"
     JAVA -cp "$TEST_DIR:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock" \
@@ -199,18 +204,19 @@ JAVAC -encoding UTF-8 \
     -d "$TEST_DIR/nav-init" \
     "$PROJECT_DIR/tests/AltScreenStartupTest.java" \
     "$PROJECT_DIR/tests/AltScreenContextRaceTest.java"
-for scenario in cold warm stop bounce-loss fpk-no-rate; do
+for scenario in cold warm stop bounce-loss fpk-no-rate most-fallback most-recorded most-release-race most-fps-file most-fps-bad; do
     JAVA \
         -cp "$TEST_DIR/nav-init:$PROJECT_DIR/build/carplay_hook.jar:$STOCK_JAR" \
         com.luka.carplay.core.AltScreenStartupTest "$scenario"
 done
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) patch=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     echo "Context regressions: $variant"
     for scenario in stop change peer readiness reconnect direct target-error rate-error stock-error bounce-error drift; do
@@ -223,13 +229,14 @@ done
 mkdir -p "$TEST_DIR/altctl"
 JAVAC -encoding UTF-8 -cp "$PROJECT_DIR/build/carplay_hook.jar:$STOCK_JAR" -d "$TEST_DIR/altctl" \
     "$PROJECT_DIR/tests/AltscreenControlTransportTest.java"
-for variant in us eu cn cn1301 cn1404; do
+for variant in us eu cn cn1301 cn1404 mu1177; do
     case "$variant" in
         us) patch=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) patch=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) patch=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
         cn1301) patch=carplay_hook_cn.jar; stock=CN_MU1301_lsd.jar ;;
         cn1404) patch=carplay_hook_cn.jar; stock=CN_MU1404_lsd.jar ;;
+        mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     JAVA -cp "$TEST_DIR/altctl:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock" \
         com.luka.carplay.core.AltscreenControlTransportTest

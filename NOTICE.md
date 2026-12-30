@@ -20,7 +20,7 @@ interoperability and research, and the project license does not relicense them.
 | Path | Owner and terms |
 | --- | --- |
 | `java_stock/*.jar` | Stock HMI jars of the MU1316, MU1329 and MU1003 firmware (Audi / Harman); compile and test reference only |
-| `java_patch/de/`, `java_patch_cn/` | Replacements of stock HMI classes: the stock parts remain the owners'; the project license covers our changes |
+| `java_patch/de/`, `java_patch_cn/`, `java_patch_mu1177/` | Replacements of stock HMI classes: the stock parts remain the owners'; the project license covers our changes |
 | `docs/sources/research/` | Decompiled stock HMI Java and third-party reference code, kept as research evidence |
 | `deploy/smartphone_integrator/smartphone_integrator`, `deploy/deva-ctrl-qc/`, `deploy/experimental/**/smartphone_integrator`, `deploy/pf/stock/`, `deploy/**/stock/` | Stock firmware files of the head unit (Harman), as shipped or binary-patched at documented offsets |
 | `assets/vc-fonts/fonts/`, `maneuver_render/resources/fonts/` | Fonts of the head unit and the virtual cockpit (Audi AudiType and others); Source Han Sans is under the SIL Open Font License |

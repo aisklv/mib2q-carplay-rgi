@@ -297,7 +297,8 @@ public final class TransportDevicePatch {
         }
         if (name.equals(NEW_DEVICE)) {
             return hash.equals("b951153589dff05e9ba3711d383a9772a5b4f3a1a3df763105365984078801cf") // US/EU/CN MU1003
-                || hash.equals("80efff7860950773615cdc74cae24dcaa04951cb8c1fe4ff0f7d43be5dc7daca"); // CN MU1404
+                || hash.equals("80efff7860950773615cdc74cae24dcaa04951cb8c1fe4ff0f7d43be5dc7daca") // CN MU1404
+                || hash.equals("8af2e3c6eafe9621c616d26684772b292488ff0aa7f3e74f3234f3d4cd8d65c1"); // EU MU1177
         }
         if (name.equals(AUTO_ACTIVATOR)) {
             return hash.equals("81a269193eb3ecdffee37a0884615cde196bde865b48db7b68f6694d8c13d6c6") // US/EU
@@ -329,7 +330,8 @@ public final class TransportDevicePatch {
         if (name.equals(TM_CONTROL)) {
             return hash.equals("2eebf6ce070c45484aaed6f315f2ef3d721e9c5f472ee2af938665818015ed4d") // US/EU
                 || hash.equals("fcdd072406ca30424574b7b44f423a80935b2fcbe23cc54a181ebc6adea3b9b2") // CN MU1003
-                || hash.equals("7855d794818c87e4cdaee65da0d0369ec30444d0049c4c8709d9f9948c11c46d"); // CN MU1404
+                || hash.equals("7855d794818c87e4cdaee65da0d0369ec30444d0049c4c8709d9f9948c11c46d") // CN MU1404
+                || hash.equals("854f405ec66fc9b5610454ebe3c45e42ca9a05e7e8b41969b77c445aac28e2de"); // EU MU1177
         }
         if (name.equals(READY_FOR_CONNECT)) {
             return hash.equals("c0163d81c7c8ec42c21e5f00c799995aa26b2e609b4992476ed44a22462730ab") // US/EU

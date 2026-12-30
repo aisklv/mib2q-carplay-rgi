@@ -47,7 +47,7 @@ unit() {   # unit [stock SI file] [stock deva size]: a fresh fake unit, BOTH jar
     cp "$UNPACKED/MHI2Q_US_AUG22_P5087_MU1316/qnx6/MMX2QC/app/10/default/app/armle/usr/sbin/mcd" "$U/mnt/app/armle/usr/sbin/mcd"
     cp "$FW/etc/mcd.conf" "$U/mnt/system/etc/mcd.conf"
     cp "${2:-$US_DEVA}" "$U/mnt/app/armle/lib/dll/deva-ctrl-qc.so"
-    echo old > "$U/$JARS/carplay_hook.jar"; echo old > "$U/$JARS/carplay_hook_cn.jar"
+    echo old > "$U/$JARS/carplay_hook.jar"; echo old > "$U/$JARS/carplay_hook_cn.jar"; echo old > "$U/$JARS/carplay_hook_mu1177.jar"
     cp -R "$MOD" "$T/mod"
     # the installer, carplay.env and startup are sources: test the checked-in ones, binaries come from the stage
     cp "$ROOT/deploy/smartphone_integrator/carplay.env" "$T/mod/carplay/root/mnt/app/root/hooks/carplay.env"
@@ -84,7 +84,7 @@ e2p MHI2_ER_VWG13_P4521 > "$T/vw"; e2p MHI2Q_ER_POG24_P5000 > "$T/po"; e2p MHI2Q
 
 unit; run "cat $T/us" || fail us "install failed"
 grep -q 'Firmware: MHI2Q_US_AUG22_P5087 (platform MHI2Q, region US, brand AU)' "$T/log" || fail us "train not read"
-has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] || fail us "want only carplay_hook.jar"
+has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] && [ ! -e "$U/$JARS/carplay_hook_mu1177.jar" ] || fail us "want only carplay_hook.jar"
 grep -q DONE "$T/log" || fail us "no DONE"
 cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator" "$ROOT/deploy/smartphone_integrator/smartphone_integrator" &&
     cmp -s "$U/mnt/app/eso/bin/apps/smartphone_integrator.carplay-stock" "$US_SI" || fail us "SI not patched in place"
@@ -173,10 +173,10 @@ grep -q 'region CN, brand AU' "$T/log" || fail cn "train not read"
 [ "$(cmp -l "$U/mnt/app/armle/lib/dll/deva-ctrl-qc.so" "$CN_DEVA" | wc -l | tr -d ' ')" = 140 ] &&
     cmp -s "$U/mnt/app/armle/lib/dll/deva-ctrl-qc.so.carplay-stock" "$CN_DEVA" &&
     spatial | grep -qx 'export AUDIO_SPATIAL=1' || fail cn "CN deva not patched in place or 5.1 off"
-has carplay_hook_cn.jar && [ ! -e "$U/$JARS/carplay_hook.jar" ] || fail cn "want only carplay_hook_cn.jar"
+has carplay_hook_cn.jar && [ ! -e "$U/$JARS/carplay_hook.jar" ] && [ ! -e "$U/$JARS/carplay_hook_mu1177.jar" ] || fail cn "want only carplay_hook_cn.jar"
 
 unit; run "cat $T/jp" || fail jp "install failed"
-has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] || fail jp "JP: want carplay_hook.jar"
+has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] && [ ! -e "$U/$JARS/carplay_hook_mu1177.jar" ] || fail jp "JP: want carplay_hook.jar"
 
 unit; mkdir "$U/mnt/app/root/mibsi"
 run "cat $T/us" || fail mibsi-empty "an empty MIBSI directory blocked installation"
@@ -211,8 +211,8 @@ for f in old kr; do
     grep -q 'not verified - installing anyway' "$T/log" && grep -q DONE "$T/log" || fail $f "second run did not install"
     check_decoder "$US_AIRPLAY" 0x8c694 0x8c6f4 4 || fail "$f" "matching decoder skipped on an unverified train"
     case $f in
-    old) has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] || fail old "US: want carplay_hook.jar" ;;
-    kr)  [ ! -e "$U/$JARS/carplay_hook.jar" ] && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] || fail kr "a jar stayed on an unverified region"
+    old) has carplay_hook.jar && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] && [ ! -e "$U/$JARS/carplay_hook_mu1177.jar" ] || fail old "US: want carplay_hook.jar" ;;
+    kr)  [ ! -e "$U/$JARS/carplay_hook.jar" ] && [ ! -e "$U/$JARS/carplay_hook_cn.jar" ] && [ ! -e "$U/$JARS/carplay_hook_mu1177.jar" ] || fail kr "a jar stayed on an unverified region"
          grep -q 'no Java patch is installed' "$T/log" || fail kr "no Java warning" ;;
     esac
 done

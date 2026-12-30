@@ -36,6 +36,7 @@ SUITES = {
     "recovery": ["tests/altscreen_recovery_test.c"],
     "health_wire": ["tests/altscreen_health_wire_test.c"],
     "negotiation": ["tests/altscreen_negotiation_test.c"],
+    "geometry": ["tests/altscreen_cluster_geometry_test.c"],
     "idle_clock": ["tests/altscreen_idle_clock_test.c"],
     "control": ["tests/altscreen_control_test.c", "altscreen_render/frame_io.c"],
     "deadline": ["tests/altscreen_deadline_test.c"],

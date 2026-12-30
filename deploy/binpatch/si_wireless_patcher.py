@@ -61,6 +61,12 @@ SI_SIGS = (
     ('listener_dispatch', 'dc0040e2ffffffea002092e5efffffea14309fe514209fe503308fe0022093e7082082e2002080e5'),
 )
 
+# The same function in an older build (P4212 / MU1177): the compiler swapped r5 and r6.
+# Object layout and the 12 displaced prologue bytes' meaning are unchanged.
+SI_SIGS_ALT = {
+    'prepare': 'f04f2de9285090e50060a0e16cd04de20170a0e10500a0e1d81495e587a5ffeb303096e5a4439fe5',
+}
+
 MASK_R0R3_R12_LR = 0xF | (1 << 12) | (1 << 14)
 
 
@@ -391,8 +397,12 @@ def resolve_si(raw):
 
     # 5. Resolve all 17 masked ARM signatures
     sigs = {}
+    alt = set()
     for name, hexstr in SI_SIGS:
         found = find_masked_once(raw, hexstr, rx_start, rx_end)
+        if found == -1 and name in SI_SIGS_ALT:
+            found = find_masked_once(raw, SI_SIGS_ALT[name], rx_start, rx_end)
+            alt.add(name)
         if found < 0:
             return None, 'sig %s %s' % (name, 'ambiguous' if found == -2 else 'not found')
         sigs[name] = rx_va + (found - rx_start)
@@ -402,8 +412,13 @@ def resolve_si(raw):
     cln_va = sigs['cleanup']
     he_va = sigs['handler_event']
 
-    def scan_bls(fn_va, reg_mov, span):
+    def scan_bls(fn_va, span):
         fo = rx_start + (fn_va - rx_va)
+        # Both prologues save the handler with MOV Rn, R0 as their third instruction.
+        save = struct.unpack_from('<I', raw, fo + 8)[0]
+        if (save & 0xFFFF0FFF) != 0xE1A00000:
+            return False, set()
+        reg_mov = 0xE1A00000 | ((save >> 12) & 0xF)  # MOV R0, Rn
         saw_he = False
         kicks = set()
         for k in range(8, span, 4):
@@ -418,8 +433,8 @@ def resolve_si(raw):
                     kicks.add(t)
         return saw_he, kicks
 
-    saw_he_p, kicks_p = scan_bls(prep_va, 0xE1A00005, 0x240)
-    saw_he_c, kicks_c = scan_bls(cln_va, 0xE1A00004, 0x240)
+    saw_he_p, kicks_p = scan_bls(prep_va, 0x400 if 'prepare' in alt else 0x240)  # P4212: call at +0x324
+    saw_he_c, kicks_c = scan_bls(cln_va, 0x240)
     if not (saw_he_p and saw_he_c):
         return None, 'prepare/cleanup do not both call handler_event'
     common_kicks = [x for x in kicks_p if x in kicks_c]

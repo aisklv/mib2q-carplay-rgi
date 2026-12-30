@@ -367,6 +367,12 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
          * on disconnect, so the stock map returns then. */
         if (this.kombiTerminal == CLUSTER_TERMINAL && com.luka.carplay.core.AltScreenModule.isConnected()) {
             logDisplay.log(10000000, "CombiMapController#switchToTargetContext SKIPPED — CarPlay owns cluster (ctx 80)");
+            /* The request never reaches DisplayManagerMIB2High, so record it here: a MOST release
+             * restores the last stock context. */
+            int blocked = this.getTargetContextID();
+            if (this.isMapContext(blocked)) {
+                com.luka.carplay.core.AltScreenModule.noteStockClusterContext(blocked);
+            }
             return;
         }
 

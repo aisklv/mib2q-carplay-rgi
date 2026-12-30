@@ -1,0 +1,50 @@
+--- a/de/audi/app/terminalmode/interapp/HighPriorityResourceTracker.java
++++ b/de/audi/app/terminalmode/interapp/HighPriorityResourceTracker.java
+@@ -5,7 +5,6 @@
+ import de.audi.app.terminalmode.CommandListHelper;
+ import de.audi.app.terminalmode.IContext;
+ import de.audi.app.terminalmode.ITerminalModeComponent;
+-import de.audi.app.terminalmode.device.TMDevice;
+ import de.audi.app.terminalmode.diagnosis.IDiagnosisCommandProvider;
+ import de.audi.app.terminalmode.diagnosis.IDiagnosisManager;
+ import de.audi.app.terminalmode.osgi.IServiceManager;
+@@ -50,8 +49,6 @@
+     public static final int SCREEN_BLOCKED_ANDROIDAUTO_BY_ECALL = 2;
+     public static final int SCREEN_BLOCKED_CARPLAY_BY_RVC = 3;
+     public static final int SCREEN_BLOCKED_ANDROIDAUTO_BY_RVC = 4;
+-    public static final int SCREEN_BLOCKED_CARLIFE_BY_ECALL = 5;
+-    public static final int SCREEN_BLOCKED_CARLIFE_BY_RVC = 6;
+ 
+     public HighPriorityResourceTracker(
+         IServiceManager iservicemanager,
+@@ -100,30 +97,6 @@
+         this.serviceManager.registerService(de.audi.atip.power.PowerEventListener.class, this, IServiceManager.EMPTY_PARAMETERS);
+         this.serviceManager.registerService(MsgListener.class, this, IServiceManager.EMPTY_PARAMETERS);
+         this.diagnosisManager.addCommandProvider(0, this.diagnosisCommandProvider);
+-        this.context
+-            .getDeviceManager()
+-            .getProperties()
+-            .activeDevice()
+-            .subscribe(
+-                new Consumer() {
+-                    public void accept(Object value) {
+-                        TMDevice tmdevice = (TMDevice)value;
+-                        if (((Boolean)HighPriorityResourceTracker.this.eCallActive.get()).booleanValue()) {
+-                            HighPriorityResourceTracker.this.lc.log(1000000, "[HighPriorityResourceTracker] ECall Lockscreenchanges");
+-                            HighPriorityResourceTracker.this
+-                                .context
+-                                .getChoiceModel(ICoreTerminalModeModelBank.SMARTPHONE_SCREEN_BLOCKED_CHOICE)
+-                                .setValue(tmdevice.isCarplayDevice() ? 1 : (tmdevice.isAndroidAutoDevice() ? 2 : 5));
+-                        } else if (((Boolean)HighPriorityResourceTracker.this.rvcActive.get()).booleanValue()) {
+-                            HighPriorityResourceTracker.this.lc.log(1000000, "[HighPriorityResourceTracker] RVC Lockscreenchanges");
+-                            HighPriorityResourceTracker.this
+-                                .context
+-                                .getChoiceModel(ICoreTerminalModeModelBank.SMARTPHONE_SCREEN_BLOCKED_CHOICE)
+-                                .setValue(tmdevice.isCarplayDevice() ? 3 : (tmdevice.isAndroidAutoDevice() ? 4 : 6));
+-                        }
+-                    }
+-                }
+-            );
+         Observables.combineLatest(this.eCallActive, this.clampSOff, this.rvcActive)
+             .using(
+                 new Observables.Combinator3() {

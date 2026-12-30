@@ -1041,6 +1041,45 @@ static void test_cluster_dict_and_modernize(void)
     }
 }
 
+/* A Top-Kombi window (ALTSCREEN_W/H/SAFE) replaces the VC panel in /info: all three view
+ * areas carry its safe frame, and the Cluster Scale presets do not apply to it. */
+static void test_cluster_dict_custom_window(void)
+{
+    static const int scales[3] = { ALT_SCALE_STANDARD, ALT_SCALE_BALANCED, ALT_SCALE_COMPACT };
+    int live = live_dicts_get(), i, area;
+    void *d;
+    const mock_arr_t *vas;
+
+    setenv("ALTSCREEN_W", "800", 1);
+    setenv("ALTSCREEN_H", "298", 1);
+    setenv("ALTSCREEN_SAFE", "127,0,546,298", 1);
+    for (i = 0; i < 3; ++i) {
+        d = build_cluster_dict_cfg(0, i, 0, scales[i]);
+        assert(d != NULL);
+        assert(mock_get_i64(d, "widthPixels") == 800 && mock_get_i64(d, "heightPixels") == 298);
+        assert(mock_get_i64(d, "widthPhysical") == 162 && mock_get_i64(d, "heightPhysical") == 60);
+        vas = (const mock_arr_t *)mock_get_child(d, "viewAreas");
+        assert(vas && is_mock_arr(vas) && vas->count == 3);
+        for (area = 0; area < 3; ++area) {
+            check_rect(vas->items[area], 0, 0, 800, 298);
+            check_rect(mock_get_child(vas->items[area], "safeArea"), 127, 0, 546, 298);
+        }
+        t_rel(d);
+        assert(live_dicts_get() == live);
+    }
+
+    /* An odd height is rejected: the VC panel at the chosen scale, not a half-applied window. */
+    setenv("ALTSCREEN_H", "299", 1);
+    d = build_cluster_dict_cfg(0, 0, 0, ALT_SCALE_BALANCED);
+    assert(d != NULL);
+    assert(mock_get_i64(d, "widthPixels") == 1792 && mock_get_i64(d, "heightPixels") == 672);
+    t_rel(d);
+    unsetenv("ALTSCREEN_W");
+    unsetenv("ALTSCREEN_H");
+    unsetenv("ALTSCREEN_SAFE");
+    assert(live_dicts_get() == live);
+}
+
 static void test_set_bool_fallbacks(void)
 {
     void *d = t_dictm(NULL, 0, NULL, NULL);
@@ -1376,6 +1415,9 @@ int main(void)
     int saw_locked;
 
     alarm(10);
+    unsetenv("ALTSCREEN_W");
+    unsetenv("ALTSCREEN_H");
+    unsetenv("ALTSCREEN_SAFE");
     setenv("ALTSCREEN_HANDLE_ALT", "1", 1);
     setenv("ALTSCREEN_ADVERT_DISPLAYS", "1", 1);
     unsetenv("CARPLAY_DIO_OWNER_MODE");
@@ -1493,9 +1535,10 @@ int main(void)
     assert(live_dicts_get() == 0);
 
     test_cluster_dict_and_modernize();
+    test_cluster_dict_custom_window();
     test_set_bool_fallbacks();
     test_set_night_and_sync();
     assert(live_dicts_get() == 0);
-    puts("altscreen_night_test: cf_init, preflight, /info seeding, CFBoolean, fallback, lock, seq, refs & race PASS");
+    puts("altscreen_night_test: cf_init, preflight, /info seeding, CFBoolean, fallback, lock, seq, refs, custom window & race PASS");
     return 0;
 }

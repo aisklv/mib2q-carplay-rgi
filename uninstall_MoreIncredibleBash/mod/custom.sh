@@ -49,6 +49,7 @@ OWNED="/mnt/app/root/hooks/libcarplay_hook.so
 /mnt/app/root/hooks/carplay_pf_watch
 /mnt/app/eso/hmi/lsd/jars/carplay_hook.jar
 /mnt/app/eso/hmi/lsd/jars/carplay_hook_cn.jar
+/mnt/app/eso/hmi/lsd/jars/carplay_hook_mu1177.jar
 /mnt/app/eso/hmi/lsd/images/HMIEarlyAppsEvoHigh/2199999.png
 /mnt/app/eso/hmi/lsd/images/carplay_dolby_atmos.png
 /mnt/app/eso/hmi/lsd/images/carplay_badge_20.png
