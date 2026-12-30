@@ -199,7 +199,7 @@ mod qnx {
         fn if_nametoindex(ifname: *const std::ffi::c_char) -> u32;
         fn mhi2q_qnx_capture(
             path: *const std::ffi::c_char,
-            argv: *const *const std::ffi::c_char,
+            argv: *const *mut std::ffi::c_char,
             output: *mut std::ffi::c_char,
             capacity: u32,
             incomplete: *mut i32,
@@ -231,9 +231,9 @@ mod qnx {
             };
             c_args.push(c);
         }
-        let mut ptrs: Vec<*const std::ffi::c_char> =
-            c_args.iter().map(|s| s.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
+        let mut ptrs: Vec<*mut std::ffi::c_char> =
+            c_args.iter().map(|s| s.as_ptr() as *mut std::ffi::c_char).collect();
+        ptrs.push(std::ptr::null_mut());
         let mut buf = vec![0u8; 4096];
         let mut incomplete = 0i32;
         let rc = unsafe {
@@ -263,7 +263,7 @@ mod qnx {
             iface_present(c"ecm1"),
             iface_present(c"uap0"),
             &read_compact_file(Path::new(wifi_ie::CAR_DHCP_OPTS_PATH)),
-            &read_compact_file(Path::new("/tmp/dhcp2.opts")),
+            &read_compact_file(Path::new(wifi_ie::CAR_DHCP2_OPTS_PATH)),
             &read_compact_file(Path::new(wifi_ie::CAR_PPP_CONNECTED_PATH)),
             &read_compact_file(Path::new(wifi_ie::CAR_PPP2_CONNECTED_PATH)),
             &read_compact_file(Path::new(DHCP_RESOLV_PATH)),

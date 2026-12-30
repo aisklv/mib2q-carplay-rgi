@@ -16,8 +16,9 @@
  *      - When ML UpMix != Off, amplifier Surround Level is forced to min (no double upmix).
  *      - On external_512, ML Height is active only when UpMix != Off; UpMix = Off keeps pure 2.0.
  *      - On external (stock 5.1), 3D Effect (Symphoria 3D) stays available in both states.
- *   4. On CarPlay 5.1.2, amplifier Surround Level is always min; Height Level directly trims
- *      discrete TFL/TFR gain via 3D Mode (Off=-100 dB, Low=0 dB, Med=+3 dB, High=+6 dB).
+ *   4. On CarPlay 5.1.2, amplifier Surround Level is always min and 3D Mode is locked to
+ *      HEIGHT_LOW (0 dB unity TFL/TFR gain); hook DSP provides Height bass management (<450 Hz
+ *      -> L/R) plus per-profile Centre and Rear trims (-3 / 0 / +3 dB) across 2.0 / 5.1 / 5.1.2.
  *
  * Java 1.4 / Foundation 1.1 compatible.
  *
@@ -49,9 +50,25 @@ public final class SoundProcessingProfiles {
     private static final int KEY_CP20_HEIGHT   = 1031; /* stored = val + 1 (1..4); 0 = unset */
     private static final int KEY_CP51_SURROUND = 1032; /* stored = raw + SURROUND_BIAS; 0 = unset (min) */
     private static final int KEY_CP51_HEIGHT   = 1033; /* stored = val + 1 (1..4); 0 = unset */
-    private static final int KEY_CP512_HEIGHT  = 1034; /* stored = val + 1 (1..4); 0 = unset */
+    private static final int KEY_CP512_HEIGHT  = 1034; /* retired: 5.1.2 amp height locked to 0 dB */
+    /* 1035 belongs to CarPlaySettingsUi.KEY_DEST_SHARING. */
+    private static final int KEY_CP512_HBM     = 1036; /* stored = val + 1 (1=off, 2=on); 0 = unset (on) */
+    private static final int KEY_CP20_CENTRE   = 1037; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    private static final int KEY_CP20_REAR     = 1038; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    private static final int KEY_CP51_CENTRE   = 1039; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    private static final int KEY_CP51_REAR     = 1040; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    private static final int KEY_CP512_CENTRE  = 1041; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    private static final int KEY_CP512_REAR    = 1042; /* stored = choice + 1 (1..3); 0 = unset (1 = 0 dB) */
+    /* 1043 and 1044 belong to CarPlaySettingsUi. 0 = unset (on), 1 = off, 2 = on. */
+    private static final int KEY_CP51_CM       = 1045;
+    private static final int KEY_CP512_CM      = 1046;
     private static final int SURROUND_BIAS     = 100;
     private static final int UNSET             = Integer.MIN_VALUE;
+
+    /* Centre / Rear trim choices (combo box indices 0..2 -> -3 / 0 / +3 dB) */
+    public static final int TRIM_MINUS_3 = 0;
+    public static final int TRIM_ZERO    = 1;
+    public static final int TRIM_PLUS_3  = 2;
 
     /* Profile IDs */
     public static final int PROFILE_GENERAL   = 0;
@@ -107,6 +124,10 @@ public final class SoundProcessingProfiles {
     private static boolean ampSurroundLevelKnown;
     private static int ampThreeD = 0;
     private static boolean ampThreeDKnown;
+    /* Set once a CarPlay profile actively modifies amp Surround/3D so CarPlay's values
+     * can never poison an unset General profile on return to Radio/Media. */
+    private static boolean carPlayModifiedSurround;
+    private static boolean carPlayModifiedThreeD;
 
     /* Live source / format state. */
     private static boolean carPlayConnected;
@@ -124,6 +145,15 @@ public final class SoundProcessingProfiles {
     private static int cp51Surround = UNSET;
     private static int cp51Height = UNSET;
     private static int cp512Height = UNSET;
+    private static int cp512HeightBassMgmt = UNSET;
+    private static int cp51CentreMgmt = 1;
+    private static int cp512CentreMgmt = 1;
+    private static int cp20Centre = UNSET;
+    private static int cp20Rear = UNSET;
+    private static int cp51Centre = UNSET;
+    private static int cp51Rear = UNSET;
+    private static int cp512Centre = UNSET;
+    private static int cp512Rear = UNSET;
 
     /* Desired hardware state + bounded reconcile window. */
     private static boolean haveDesired;
@@ -164,6 +194,8 @@ public final class SoundProcessingProfiles {
             ampSurroundLevelKnown = false;
             ampThreeD = 0;
             ampThreeDKnown = false;
+            carPlayModifiedSurround = false;
+            carPlayModifiedThreeD = false;
             carPlayConnected = false;
             carPlayAudioFocus = false;
             activeHookFormat = FMT_NONE;
@@ -177,6 +209,14 @@ public final class SoundProcessingProfiles {
             cp51Surround = UNSET;
             cp51Height = UNSET;
             cp512Height = UNSET;
+            cp512HeightBassMgmt = UNSET;
+            cp51CentreMgmt = cp512CentreMgmt = 1;
+            cp20Centre = UNSET;
+            cp20Rear = UNSET;
+            cp51Centre = UNSET;
+            cp51Rear = UNSET;
+            cp512Centre = UNSET;
+            cp512Rear = UNSET;
             haveDesired = false;
             desiredSurroundOn = true;
             desiredSurroundLevel = 0;
@@ -321,7 +361,11 @@ public final class SoundProcessingProfiles {
             KEY_GEN_SURROUND, KEY_GEN_THREE_D,
             KEY_CP20_SURROUND, KEY_CP20_HEIGHT,
             KEY_CP51_SURROUND, KEY_CP51_HEIGHT,
-            KEY_CP512_HEIGHT
+            KEY_CP512_HEIGHT, KEY_CP512_HBM,
+            KEY_CP20_CENTRE, KEY_CP20_REAR,
+            KEY_CP51_CENTRE, KEY_CP51_REAR,
+            KEY_CP512_CENTRE, KEY_CP512_REAR,
+            KEY_CP51_CM, KEY_CP512_CM
         };
         for (int i = 0; i < keys.length; i++) {
             try { FlushValuesDict.register(NAMESPACE, keys[i]); }
@@ -365,6 +409,15 @@ public final class SoundProcessingProfiles {
         int c51s = readInt(st, KEY_CP51_SURROUND, 0);
         int c51h = readInt(st, KEY_CP51_HEIGHT, 0);
         int c512h = readInt(st, KEY_CP512_HEIGHT, 0);
+        int c512bm = readInt(st, KEY_CP512_HBM, 0);
+        int cm51 = readInt(st, KEY_CP51_CM, 0);
+        int cm512 = readInt(st, KEY_CP512_CM, 0);
+        int c20c = readInt(st, KEY_CP20_CENTRE, 0);
+        int c20r = readInt(st, KEY_CP20_REAR, 0);
+        int c51c = readInt(st, KEY_CP51_CENTRE, 0);
+        int c51r = readInt(st, KEY_CP51_REAR, 0);
+        int c512c = readInt(st, KEY_CP512_CENTRE, 0);
+        int c512r = readInt(st, KEY_CP512_REAR, 0);
         synchronized (LOCK) {
             generalSoundProc = (sp == 0) ? 0 : 1;
             generalSurround = (gs != 0) ? (gs - SURROUND_BIAS) : UNSET;
@@ -374,6 +427,15 @@ public final class SoundProcessingProfiles {
             cp51Surround = (c51s != 0) ? (c51s - SURROUND_BIAS) : UNSET;
             cp51Height = (c51h >= 1 && c51h <= 4) ? (c51h - 1) : UNSET;
             cp512Height = (c512h >= 1 && c512h <= 4) ? (c512h - 1) : UNSET;
+            cp512HeightBassMgmt = (c512bm == 1 || c512bm == 2) ? (c512bm - 1) : UNSET;
+            cp51CentreMgmt = cm51 == 1 ? 0 : 1;
+            cp512CentreMgmt = cm512 == 1 ? 0 : 1;
+            cp20Centre = (c20c >= 1 && c20c <= 3) ? (c20c - 1) : UNSET;
+            cp20Rear = (c20r >= 1 && c20r <= 3) ? (c20r - 1) : UNSET;
+            cp51Centre = (c51c >= 1 && c51c <= 3) ? (c51c - 1) : UNSET;
+            cp51Rear = (c51r >= 1 && c51r <= 3) ? (c51r - 1) : UNSET;
+            cp512Centre = (c512c >= 1 && c512c <= 3) ? (c512c - 1) : UNSET;
+            cp512Rear = (c512r >= 1 && c512r <= 3) ? (c512r - 1) : UNSET;
             loaded = true;
         }
         sendAudioHeightCfgToHook();
@@ -406,7 +468,7 @@ public final class SoundProcessingProfiles {
     public static int getGeneralSurround() {
         synchronized (LOCK) {
             if (generalSurround != UNSET) return clamp(generalSurround, surroundMin, surroundMax);
-            if (ampSurroundLevelKnown) return clamp(ampSurroundLevel, surroundMin, surroundMax);
+            if (!carPlayModifiedSurround && ampSurroundLevelKnown) return clamp(ampSurroundLevel, surroundMin, surroundMax);
             return surroundMin;
         }
     }
@@ -414,7 +476,7 @@ public final class SoundProcessingProfiles {
     public static int getGeneralThreeD() {
         synchronized (LOCK) {
             if (generalThreeD != UNSET) return clamp(generalThreeD, HEIGHT_OFF, HEIGHT_HIGH);
-            if (ampThreeDKnown) return clamp(ampThreeD, HEIGHT_OFF, HEIGHT_HIGH);
+            if (!carPlayModifiedThreeD && ampThreeDKnown) return clamp(ampThreeD, HEIGHT_OFF, HEIGHT_HIGH);
             return HEIGHT_OFF;
         }
     }
@@ -452,10 +514,71 @@ public final class SoundProcessingProfiles {
     }
 
     public static int getCp512Height() {
+        return HEIGHT_LOW;
+    }
+
+    public static int getCp512HeightBassMgmt() {
         synchronized (LOCK) {
-            if (cp512Height != UNSET) return clamp(cp512Height, HEIGHT_OFF, HEIGHT_HIGH);
-            return HEIGHT_MED;
+            if (cp512HeightBassMgmt != UNSET) return cp512HeightBassMgmt != 0 ? 1 : 0;
+            return 1;
         }
+    }
+
+    public static int getCentreManagement(boolean native512) {
+        synchronized (LOCK) { return native512 ? cp512CentreMgmt : cp51CentreMgmt; }
+    }
+
+    public static void setCentreManagement(boolean native512, int enable) {
+        int v = enable != 0 ? 1 : 0;
+        synchronized (LOCK) {
+            if (native512) cp512CentreMgmt = v;
+            else cp51CentreMgmt = v;
+        }
+        writeInt(native512 ? KEY_CP512_CM : KEY_CP51_CM, v + 1);
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static int getCp20Centre() {
+        synchronized (LOCK) {
+            return (cp20Centre != UNSET) ? clamp(cp20Centre, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int getCp20Rear() {
+        synchronized (LOCK) {
+            return (cp20Rear != UNSET) ? clamp(cp20Rear, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int getCp51Centre() {
+        synchronized (LOCK) {
+            return (cp51Centre != UNSET) ? clamp(cp51Centre, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int getCp51Rear() {
+        synchronized (LOCK) {
+            return (cp51Rear != UNSET) ? clamp(cp51Rear, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int getCp512Centre() {
+        synchronized (LOCK) {
+            return (cp512Centre != UNSET) ? clamp(cp512Centre, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int getCp512Rear() {
+        synchronized (LOCK) {
+            return (cp512Rear != UNSET) ? clamp(cp512Rear, TRIM_MINUS_3, TRIM_PLUS_3) : TRIM_ZERO;
+        }
+    }
+
+    public static int trimChoiceToDb(int choice) {
+        if (choice <= TRIM_MINUS_3) return -3;
+        if (choice >= TRIM_PLUS_3) return 3;
+        return 0;
     }
 
     /* ---- Profile setters (called from UI on HMI thread) ---- */
@@ -564,11 +687,71 @@ public final class SoundProcessingProfiles {
     }
 
     public static void setCp512Height(int mode) {
-        int clamped = clamp(mode, HEIGHT_OFF, HEIGHT_HIGH);
-        synchronized (LOCK) { cp512Height = clamped; }
-        writeInt(KEY_CP512_HEIGHT, clamped + 1);
-        Log.i(TAG, "CarPlay 5.1.2 Height=" + clamped);
+        /* 5.1.2 amplifier height trim is locked to HEIGHT_LOW (0 dB); keep API as no-op for compatibility. */
         applyActiveProfile(false);
+        notifyUi();
+    }
+
+    public static void setCp512HeightBassMgmt(int enable) {
+        int v = (enable != 0) ? 1 : 0;
+        synchronized (LOCK) { cp512HeightBassMgmt = v; }
+        writeInt(KEY_CP512_HBM, v + 1);
+        Log.i(TAG, "CarPlay 5.1.2 Height bass mgmt=" + v);
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp20Centre(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp20Centre = c; }
+        writeInt(KEY_CP20_CENTRE, c + 1);
+        Log.i(TAG, "CarPlay 2.0 Centre=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp20Rear(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp20Rear = c; }
+        writeInt(KEY_CP20_REAR, c + 1);
+        Log.i(TAG, "CarPlay 2.0 Rear=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp51Centre(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp51Centre = c; }
+        writeInt(KEY_CP51_CENTRE, c + 1);
+        Log.i(TAG, "CarPlay 5.1 Centre=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp51Rear(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp51Rear = c; }
+        writeInt(KEY_CP51_REAR, c + 1);
+        Log.i(TAG, "CarPlay 5.1 Rear=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp512Centre(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp512Centre = c; }
+        writeInt(KEY_CP512_CENTRE, c + 1);
+        Log.i(TAG, "CarPlay 5.1.2 Centre=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
+        notifyUi();
+    }
+
+    public static void setCp512Rear(int choice) {
+        int c = clamp(choice, TRIM_MINUS_3, TRIM_PLUS_3);
+        synchronized (LOCK) { cp512Rear = c; }
+        writeInt(KEY_CP512_REAR, c + 1);
+        Log.i(TAG, "CarPlay 5.1.2 Rear=" + trimChoiceToDb(c) + " dB");
+        sendAudioHeightCfgToHook();
         notifyUi();
     }
 
@@ -578,15 +761,30 @@ public final class SoundProcessingProfiles {
         notifyUi();
     }
 
-    /** Push sticky CMD_AUDIO_CFG [u8 h20][u8 h51] to libcarplay_hook.so. */
+    /** Push sticky 11-byte CMD_AUDIO_CFG [h20, h51, hbm512, c20, r20, c51, r51, c512, r512, cm51, cm512] to libcarplay_hook.so. */
     public static void sendAudioHeightCfgToHook() {
         boolean amp512 = isAmp512();
         int upmix = getCp20Upmix();
         int h20 = (amp512 && upmix != CarPlaySettingsUi.LEVEL_OFF && getCp20Height() > HEIGHT_OFF) ? 1 : 0;
         int h51 = (amp512 && getCp51Height() > HEIGHT_OFF) ? 1 : 0;
+        int hbm512 = getCp512HeightBassMgmt();
+        int c20 = (upmix != CarPlaySettingsUi.LEVEL_OFF) ? trimChoiceToDb(getCp20Centre()) : 0;
+        int r20 = (upmix != CarPlaySettingsUi.LEVEL_OFF) ? trimChoiceToDb(getCp20Rear()) : 0;
+        int c51 = trimChoiceToDb(getCp51Centre());
+        int r51 = trimChoiceToDb(getCp51Rear());
+        int c512 = trimChoiceToDb(getCp512Centre());
+        int r512 = trimChoiceToDb(getCp512Rear());
         try {
             CarplayBus.getInstance().sendStickyBinary(
-                CarplayBus.CMD_AUDIO_CFG, new byte[]{(byte) h20, (byte) h51});
+                CarplayBus.CMD_AUDIO_CFG,
+                new byte[]{
+                    (byte) h20, (byte) h51, (byte) hbm512,
+                    (byte) c20, (byte) r20,
+                    (byte) c51, (byte) r51,
+                    (byte) c512, (byte) r512,
+                    (byte) (amp512 ? getCentreManagement(false) : 0),
+                    (byte) (amp512 ? getCentreManagement(true) : 0)
+                });
         } catch (Throwable t) {
             Log.w(TAG, "CMD_AUDIO_CFG send failed: " + t);
         }
@@ -747,7 +945,8 @@ public final class SoundProcessingProfiles {
                 pendingSurroundTarget = UNSET;
                 surroundCmdSentAtMs = 0L;
             }
-            if (generalSurround == UNSET && activeProfile == PROFILE_GENERAL && ampSurroundOn != 0) {
+            if (generalSurround == UNSET && activeProfile == PROFILE_GENERAL
+                    && ampSurroundOn != 0 && !carPlayModifiedSurround) {
                 /* Preserve raw negative bipolar values before real limits (-9..+9) arrive. */
                 generalSurround = surroundLimitsKnown ? clamp(value, surroundMin, surroundMax) : value;
                 capturedGeneral = true;
@@ -778,15 +977,22 @@ public final class SoundProcessingProfiles {
         int clamped = clamp(value, HEIGHT_OFF, HEIGHT_HIGH);
         boolean needReconcile = false;
         boolean capturedGeneral = false;
+        boolean shouldLog;
+        int logProfile;
+        int logDesired;
         long now = System.currentTimeMillis();
         synchronized (LOCK) {
+            shouldLog = !ampThreeDKnown || ampThreeD != clamped;
             ampThreeD = clamped;
             ampThreeDKnown = true;
+            logProfile = activeProfile;
+            logDesired = haveDesired ? desiredThreeD : UNSET;
             if (clamped == sentThreeD) {
                 sentThreeD = UNSET;
                 threeDCmdSentAtMs = 0L;
             }
-            if (generalThreeD == UNSET && activeProfile == PROFILE_GENERAL && ampSurroundOn != 0) {
+            if (generalThreeD == UNSET && activeProfile == PROFILE_GENERAL
+                    && ampSurroundOn != 0 && !carPlayModifiedThreeD) {
                 generalThreeD = clamped;
                 capturedGeneral = true;
             }
@@ -802,12 +1008,39 @@ public final class SoundProcessingProfiles {
                 }
             }
         }
+        if (shouldLog) {
+            Log.i(TAG, "amp 3D reported=" + clamped
+                + " (profile=" + profileName(logProfile)
+                + " desired=" + (logDesired != UNSET ? String.valueOf(logDesired) : "unset") + ")");
+        }
         if (capturedGeneral) {
             notifyUi();
         }
         if (needReconcile) {
             postApplyToAmp(true);
         }
+    }
+
+    static void onAmpModelCreated() {
+        boolean needApply;
+        synchronized (LOCK) {
+            needApply = haveDesired;
+        }
+        if (!needApply) return;
+        /* Always post asynchronously so stock SurroundRange / ThreeDMode constructors
+         * finish calling setRangeListener / setChoiceListener before we dispatch. */
+        IFrameworkAccess f = fw;
+        if (f == null) f = SoundControlUi.getFramework();
+        if (f == null || f.getHMIService() == null) return;
+        EventDispatcher d = f.getHMIService().getEventDispatcher();
+        if (d == null) return;
+        try {
+            d.postEvent(new RunnableEvent(new Runnable() {
+                public void run() {
+                    applyDesiredOnHmiThread(true);
+                }
+            }));
+        } catch (Throwable ignored) {}
     }
 
     static void onAmplifierReady() {
@@ -860,14 +1093,27 @@ public final class SoundProcessingProfiles {
             profileChanged = (profile != activeProfile);
             activeProfile = profile;
 
+            if (profile != PROFILE_GENERAL) {
+                /* Snapshot pre-CarPlay amplifier Surround/3D before CarPlay overrides them. */
+                if (generalSurround == UNSET && !carPlayModifiedSurround && ampSurroundLevelKnown) {
+                    generalSurround = surroundLimitsKnown
+                        ? clamp(ampSurroundLevel, surroundMin, surroundMax) : ampSurroundLevel;
+                }
+                if (generalThreeD == UNSET && !carPlayModifiedThreeD && ampThreeDKnown) {
+                    generalThreeD = clamp(ampThreeD, HEIGHT_OFF, HEIGHT_HIGH);
+                }
+            }
+
             if (profile == PROFILE_GENERAL) {
                 wantOn = (generalSoundProc != 0);
                 wantSurround = (generalSurround != UNSET)
                     ? clamp(generalSurround, surroundMin, surroundMax)
-                    : (ampSurroundLevelKnown ? clamp(ampSurroundLevel, surroundMin, surroundMax) : UNSET);
+                    : (!carPlayModifiedSurround && ampSurroundLevelKnown
+                        ? clamp(ampSurroundLevel, surroundMin, surroundMax) : UNSET);
                 wantThreeD = (generalThreeD != UNSET)
                     ? clamp(generalThreeD, HEIGHT_OFF, HEIGHT_HIGH)
-                    : (ampThreeDKnown ? clamp(ampThreeD, HEIGHT_OFF, HEIGHT_HIGH) : UNSET);
+                    : (!carPlayModifiedThreeD && ampThreeDKnown
+                        ? clamp(ampThreeD, HEIGHT_OFF, HEIGHT_HIGH) : UNSET);
                 /* On Bose (17/18/19), THREE_D_MODE_CHOICE is the AudioPilot DSP gate (no separate SurroundOnOff). */
                 if (wantOn && boseAmp && (wantThreeD == UNSET || wantThreeD <= HEIGHT_OFF)) {
                     wantThreeD = HEIGHT_LOW;
@@ -893,12 +1139,10 @@ public final class SoundProcessingProfiles {
                     ? true
                     : !(ampSurroundOn == 0 && wantSurround == surroundMin && wantThreeD == HEIGHT_OFF);
             } else {
-                /* PROFILE_CP_5_1_2: discrete 8ch Atmos, Symphoria Surround always min, 3D = Height trim.
-                 * Default HEIGHT_MED (+3 dB) matches iOS 5.1.2's -3 dB fold of Top Front/Top Rear
-                 * and J525 R276/R277 electrical voicing (-3/-5 dB re FL/FR). */
+                /* PROFILE_CP_5_1_2: discrete 8ch Atmos, Symphoria Surround always min,
+                 * 3D Height trim locked to HEIGHT_LOW (0 dB unity TFL/TFR gain). */
                 wantSurround = surroundMin;
-                wantThreeD = (cp512Height != UNSET)
-                    ? clamp(cp512Height, HEIGHT_OFF, HEIGHT_HIGH) : HEIGHT_MED;
+                wantThreeD = HEIGHT_LOW;
                 wantOn = true;
             }
 
@@ -934,25 +1178,46 @@ public final class SoundProcessingProfiles {
         }
     }
 
-    private static void scheduleFollowUpReconcileLocked() {
-        cancelReconcileTaskLocked();
-        if (reconcileTimer == null) {
-            reconcileTimer = new Timer(true);
-        }
-        final TimerTask task = new TimerTask() {
+    private static TimerTask newReconcileTask() {
+        return new TimerTask() {
             public void run() {
-                synchronized (LOCK) {
-                    if (pendingReconcileTask != this) return;
-                    pendingReconcileTask = null;
+                try {
+                    synchronized (LOCK) {
+                        if (pendingReconcileTask != this) return;
+                        pendingReconcileTask = null;
+                    }
+                    postApplyToAmp(true);
+                } catch (Throwable t) {
+                    Log.w(TAG, "reconcile timer failed: " + t);
                 }
-                postApplyToAmp(true);
             }
         };
-        pendingReconcileTask = task;
+    }
+
+    private static void scheduleFollowUpReconcileLocked() {
+        cancelReconcileTaskLocked();
         try {
+            if (reconcileTimer == null) {
+                reconcileTimer = new Timer(true);
+            }
+            TimerTask task = newReconcileTask();
+            pendingReconcileTask = task;
             reconcileTimer.schedule(task, SOURCE_RECONCILE_DELAY_MS);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            try { if (reconcileTimer != null) reconcileTimer.cancel(); } catch (Throwable ignored) {}
+            reconcileTimer = null;
             pendingReconcileTask = null;
+            try {
+                reconcileTimer = new Timer(true);
+                TimerTask retryTask = newReconcileTask();
+                pendingReconcileTask = retryTask;
+                reconcileTimer.schedule(retryTask, SOURCE_RECONCILE_DELAY_MS);
+            } catch (Throwable t2) {
+                try { if (reconcileTimer != null) reconcileTimer.cancel(); } catch (Throwable ignored) {}
+                reconcileTimer = null;
+                pendingReconcileTask = null;
+                Log.w(TAG, "scheduleFollowUpReconcile failed: " + t2);
+            }
         }
     }
 
@@ -981,6 +1246,7 @@ public final class SoundProcessingProfiles {
 
     static void applyDesiredOnHmiThread(boolean isReconcile) {
         if (!SoundControlUi.surroundSupported()) return;
+        int profile;
         boolean wantOn;
         int wantSurround;
         int wantThreeD;
@@ -995,6 +1261,7 @@ public final class SoundProcessingProfiles {
         long now = System.currentTimeMillis();
         synchronized (LOCK) {
             if (!haveDesired) return;
+            profile = activeProfile;
             wantOn = desiredSurroundOn;
             wantSurround = desiredSurroundLevel;
             wantThreeD = desiredThreeD;
@@ -1021,12 +1288,15 @@ public final class SoundProcessingProfiles {
             boolean turnedOn = false;
             /* 1. SurroundOnOff: ONLY send when state actually differs (avoids ~1 s Alpine B&O mute). */
             if (effOn != wantOn) {
-                SoundControlUi.applySurroundOnOffFromProfile(wantOn);
-                synchronized (LOCK) {
-                    sentSurroundOn = wantOn;
-                    surroundOnCmdSentAtMs = System.currentTimeMillis();
+                if (SoundControlUi.applySurroundOnOffFromProfile(wantOn)) {
+                    synchronized (LOCK) {
+                        sentSurroundOn = wantOn;
+                        surroundOnCmdSentAtMs = System.currentTimeMillis();
+                    }
+                    turnedOn = wantOn;
+                } else {
+                    Log.w(TAG, "amp DSP skipped: surroundModel not ready (want=" + (wantOn ? "on" : "off") + ")");
                 }
-                turnedOn = wantOn;
             }
             if (wantOn) {
                 /* 2. Surround level (seamless delta via stock SurroundRange). */
@@ -1038,7 +1308,21 @@ public final class SoundProcessingProfiles {
                             pendingSurroundTarget = wantSurround;
                             surroundCmdSentAtMs = System.currentTimeMillis();
                         }
-                        SoundControlUi.applySurroundLevelDeltaFromProfile(delta);
+                        if (SoundControlUi.applySurroundLevelDeltaFromProfile(delta)) {
+                            if (profile != PROFILE_GENERAL) {
+                                synchronized (LOCK) {
+                                    carPlayModifiedSurround = true;
+                                }
+                            }
+                        } else {
+                            synchronized (LOCK) {
+                                if (pendingSurroundTarget == wantSurround) {
+                                    pendingSurroundTarget = UNSET;
+                                    surroundCmdSentAtMs = 0L;
+                                }
+                            }
+                            Log.w(TAG, "amp Surround skipped: surroundLevelModel not ready (want=" + wantSurround + ")");
+                        }
                     }
                 }
                 /* 3. 3D effect / Height level (seamless choice via stock ThreeDMode). */
@@ -1049,7 +1333,24 @@ public final class SoundProcessingProfiles {
                         sentThreeD = wantThreeD;
                         threeDCmdSentAtMs = System.currentTimeMillis();
                     }
-                    SoundControlUi.applyThreeDModeFromProfile(wantThreeD);
+                    if (SoundControlUi.applyThreeDModeFromProfile(wantThreeD)) {
+                        if (profile != PROFILE_GENERAL) {
+                            synchronized (LOCK) {
+                                carPlayModifiedThreeD = true;
+                            }
+                        }
+                        Log.i(TAG, "amp 3D -> " + wantThreeD
+                            + " (cur=" + (curThreeDKnown ? String.valueOf(curThreeD) : "unknown")
+                            + (isReconcile ? " reconcile" : "") + ")");
+                    } else {
+                        synchronized (LOCK) {
+                            if (sentThreeD == wantThreeD) {
+                                sentThreeD = UNSET;
+                                threeDCmdSentAtMs = 0L;
+                            }
+                        }
+                        Log.w(TAG, "amp 3D skipped: threeDModel not ready (want=" + wantThreeD + ")");
+                    }
                 }
             }
         } catch (Throwable t) {

@@ -49,20 +49,21 @@ def main():
     run('python3','wireless/si/test_si_stage2.py')
     run('python3','wireless/si/qemu_stage1.py','--stage2','--timeout','100',
         '--workdir',OUT/'qemu-acceptance')
-    run('bash','scripts/build_hook_wireless.sh')
+    run('bash','scripts/build_hook.sh')
     run('bash','scripts/build_java.sh')
     run('python3','wireless/graft/build_offline.py')
     run('python3','wireless/receiver_bridge/build_offline.py','--receiver','stock210','--property-handoff')
     run('python3','wireless/integration/build_owner_offline.py','--stock210','--property-handoff')
     run('python3','wireless/integration/build_launch_candidate.py','--stock210','--property-handoff','--si-owned')
     run('docker','run','--rm','--platform=linux/amd64','-v',f'{ROOT.parents[1]}:/src',
-        '-w','/src/Patches/mhi2-carplay',os.environ.get('QNX_RUST_IMAGE','qnx65-armv7-toolchain:8.5-rust'),
+        '-w','/src/Patches/mhi2-carplay',os.environ.get('QNX_RUST_IMAGE','qnx65-armv7-toolchain:rust'),
         '/opt/rust/qnx-cargo','build','--manifest-path','/src/Patches/mhi2-carplay/wireless/daemon/Cargo.toml',
         '--bin','wireless-daemon')
     run('python3','wireless/si/test_qemu_vehicle_providers.py')
     run('python3','wireless/si/qemu_stage1.py','--stage2','--vehicle-providers',
         '--carplay-coded','--rcc-fec-fixture','--timeout','210',
         '--workdir',OUT/'qemu-positive')
+    si_abi3=OUT/'qemu-acceptance/smartphone_integrator.si_wireless_abi3'
     integrated=[]
     if args.full_cycle:
         for fault in ('blackhole','microphone','partial-record','rfcomm-gap','dio-crash','daemon-crash','si-crash','icmp','features'):
@@ -78,7 +79,7 @@ def main():
             for name,expected in record['source_hashes'].items():
                 assert digest((ROOT/name).read_bytes())==expected, f'stale integrated source {name}'
             for key,path in (
-                ('si',OUT/'smartphone_integrator.si_wireless_stage1'),
+                ('si',si_abi3),
                 ('adapter',OUT/'libsi_adapter.so'),
                 ('dio_libcarplay_hook.so',ROOT/'build/wireless/libcarplay_hook.so'),
                 ('integrated_wireless-daemon',ROOT/'wireless/daemon/target/armv7-unknown-nto-qnx650/release/wireless-daemon'),
@@ -86,11 +87,11 @@ def main():
                 assert record['build']['payloads'][key]['sha256']==digest(path.read_bytes()), f'integrated payload differs: {key}'
             integrated.append((fault,work))
     run('docker','run','--rm','--platform=linux/amd64','-v',f'{ROOT}:/src',
-        '-w','/src',f"qnx65-armv7-toolchain:{os.environ.get('QNX_TOOLCHAIN_VARIANT', '8.5')}",'arm-unknown-nto-qnx6.5.0eabi-gcc',
+        '-w','/src',f"qnx65-armv7-toolchain:{os.environ.get('QNX_TOOLCHAIN_VARIANT', 'latest')}",'arm-unknown-nto-qnx6.5.0eabi-gcc',
         '-std=c99','-Wall','-Wextra','-Werror','wireless/si/si_control_client.c','wireless/si/si_wire.c',
         '-lsocket','-o','build/si-wireless-stage2/si_control_client')
     paths={
-        'si/smartphone_integrator':OUT/'smartphone_integrator.si_wireless_stage1',
+        'si/smartphone_integrator':si_abi3,
         'si/libsi_adapter.so':OUT/'libsi_adapter.so',
         'si/si_control_client':OUT/'si_control_client',
         'reference/smartphone_integrator.rearm':ROOT/'deploy/smartphone_integrator/smartphone_integrator',
@@ -110,7 +111,7 @@ def main():
         'evidence/java-cn.json':ROOT/'build/carplay_hook_cn-build.json',
         'config/wireless_carplay.env.example':ROOT/'wireless/integration/out/wireless_carplay.si_owned.env.example',
         'config/rc.local.review.sh':ROOT/'wireless/integration/out/rc.local.si_owned.offline.sh',
-        'evidence/candidate.json':OUT/'manifest.json',
+        'evidence/candidate.json':OUT/'qemu-acceptance/build-receipt.json',
         'evidence/adapter.json':OUT/'libsi_adapter.so.receipt.json',
         'evidence/offline-tests.json':OUT/'offline-tests.json',
         'evidence/qemu-native.json':OUT/'qemu-acceptance/run-receipt.json',
@@ -132,16 +133,16 @@ def main():
     for name,expected in receipt['sources'].items():
         assert digest((ROOT/'wireless/si'/name).read_bytes())==expected, f'stale adapter source {name}'
     native=json.loads((OUT/'qemu-acceptance/run-receipt.json').read_text())
-    assert native['status']=='PASS' and native['abi']==2 and not native['no_adapter']
+    assert native['status']=='PASS' and native['abi']==3 and not native['no_adapter']
     assert native['payloads']['adapter']['sha256']==digest((OUT/'libsi_adapter.so').read_bytes())
-    assert native['payloads']['si']['sha256']==digest((OUT/'smartphone_integrator.si_wireless_stage1').read_bytes())
+    assert native['payloads']['si']['sha256']==digest(si_abi3.read_bytes())
     assert native['log_sha256']==digest((OUT/'qemu-acceptance/qemu_stage1.log').read_bytes())
     for name,expected in native['sources'].items():
         assert digest((ROOT/name).read_bytes())==expected, f'stale native QEMU source {name}'
     positive=json.loads((OUT/'qemu-positive/run-receipt.json').read_text())
     assert positive['status']=='PASS' and positive['rcc_fec_fixture']
     assert positive['payloads']['adapter']['sha256']==digest((OUT/'libsi_adapter.so').read_bytes())
-    assert positive['payloads']['si']['sha256']==digest((OUT/'smartphone_integrator.si_wireless_stage1').read_bytes())
+    assert positive['payloads']['si']['sha256']==digest(si_abi3.read_bytes())
     assert positive['payloads']['dio_libcarplay_hook.so']['sha256']==digest((ROOT/'build/wireless/libcarplay_hook.so').read_bytes())
     assert positive['log_sha256']==digest((OUT/'qemu-positive/qemu_stage1.log').read_bytes())
     for name,expected in positive['sources'].items():

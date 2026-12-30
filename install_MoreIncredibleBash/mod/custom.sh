@@ -129,46 +129,12 @@ stock_text_src() {
     if [ -f "$1.carplay-stock" ]; then echo "$1.carplay-stock"; else echo "$1"; fi
 }
 
-find_mp() {
-    mp=${CARPLAY_MICROPYTHON:-}
-    [ -n "$mp" ] && return 0
-    for c in "$D/../apps/sbin/beta/micropython" /fs/sda0/apps/sbin/beta/micropython /fs/sdb0/apps/sbin/beta/micropython "$(command -v micropython 2>/dev/null)"; do
-        [ -n "$c" ] && [ -f "$c" ] && { mp=$c; return 0; }
-    done
-    return 1
-}
-
-# ---- E2P / firmware / foreign-mod gates --------------------------------------
-e2p_bytes() {
-    out=/tmp/carplay_e2p.$$
-    $1 > "$out" 2>/dev/null &
-    p=$!; i=0
-    while kill -0 $p 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
-    kill $p 2>/dev/null
-    while read -r addr rest; do
-        case $addr in 0x*|0X*) ;; *) continue ;; esac
-        for tok in $rest; do
-            while [ -n "$tok" ]; do
-                b=${tok%"${tok#??}"}; tok=${tok#??}
-                case $b in [0-9a-fA-F][0-9a-fA-F]) echo "$b" ;; *) break ;; esac
-            done
-        done
-    done < "$out"
-    rm -f "$out"
-}
-
-E2P_READ=${E2P_READ:-"on -f rcc /usr/apps/modifyE2P r 3A0 19"}
-read_train() {
-    TRAIN=
-    for b in $(e2p_bytes "$E2P_READ"); do
-        d=$((16#$b))
-        c=$(printf "\\$((d/64))$((d/8%8))$((d%8))")
-        case $c in
-            [A-Za-z0-9_]) TRAIN=$TRAIN$c ;;
-            *) [ -z "$TRAIN" ] || break ;;
-        esac
-    done
-}
+STOCK_TRAIN=/mnt/app/root/.carplay-stock-train
+STOCK_TMP=/tmp/
+APP_DIR=/mnt/app/
+ETC_DIR=/mnt/system/etc/
+RUN_DIR=/ramdisk/
+. "$RES/stock_guard.sh" || exit 1
 
 E2P_AMP_READ=${E2P_AMP_READ:-"on -f rcc /usr/apps/modifyE2P r FC 1"}
 read_amp() {
@@ -176,8 +142,191 @@ read_amp() {
     case ${1:-} in 02) AMP=external ;; 01) AMP=internal ;; *) AMP=unknown ;; esac
 }
 
+# 5F long coding starts at E2P 0xF1 (byte 11 = 0xFC amp, byte 19 = 0x104 USB config).
+# Bits 6-7 of byte 19 must be 3 (iPod, 0xC0..0xFF) for stock SI to admit CarPlay.
+# Strict single-byte parser: requires exit 0, address 0x104 (any zero-padding),
+# and exactly one complete 2-hex-digit byte (never accepts error words like "failed").
+E2P_USB_READ=${E2P_USB_READ:-"on -f rcc /usr/apps/modifyE2P r 104 1"}
+read_usb_coding() {
+    USB_CODING=unknown
+    USB_CODING_HEX=
+    _uout=/tmp/carplay_e2p_usb.$$
+    $E2P_USB_READ > "$_uout" 2>/dev/null &
+    _up=$!; _ui=0; _urc=0
+    while kill -0 "$_up" 2>/dev/null && [ "$_ui" -lt 10 ]; do
+        sleep 1 & _us=$!; wait "$_us" 2>/dev/null || true
+        _ui=$((_ui + 1))
+    done
+    if kill -0 "$_up" 2>/dev/null; then
+        kill "$_up" 2>/dev/null || true
+        sleep 1
+        kill -9 "$_up" 2>/dev/null || true
+        wait "$_up" 2>/dev/null || true
+        rm -f "$_uout"
+        return 0
+    fi
+    wait "$_up" 2>/dev/null || _urc=$?
+    if [ "$_urc" -ne 0 ]; then
+        rm -f "$_uout"
+        return 0
+    fi
+    _ufound=0
+    while read -r _uaddr _ubyte _uextra; do
+        case $_uaddr in
+            0x*|0X*)
+                _ua=${_uaddr#??}; _ua=${_ua%:}
+                while :; do case $_ua in 0?*) _ua=${_ua#0} ;; *) break ;; esac; done
+                case $_ua in
+                    104)
+                        [ -z "${_uextra:-}" ] || { _ufound=2; break; }
+                        case ${_ubyte:-} in
+                            [0-9a-fA-F][0-9a-fA-F])
+                                USB_CODING_HEX=$_ubyte
+                                _ufound=$((_ufound + 1)) ;;
+                            *)
+                                _ufound=2; break ;;
+                        esac ;;
+                esac ;;
+        esac
+    done < "$_uout"
+    rm -f "$_uout"
+    [ "$_ufound" -eq 1 ] || { USB_CODING_HEX=; return 0; }
+    case $USB_CODING_HEX in
+        [cCdDeEfF][0-9a-fA-F]) USB_CODING=ipod ;;
+        [89aAbB][0-9a-fA-F])   USB_CODING=usb_full ;;
+        [4567][0-9a-fA-F])     USB_CODING=charging_only ;;
+        [0123][0-9a-fA-F])     USB_CODING=off ;;
+        *)                     USB_CODING=unknown; USB_CODING_HEX= ;;
+    esac
+}
+
+check_usb_coding() {
+    read_usb_coding
+    case $USB_CODING in
+        ipod)
+            echo "  USB coding (5F byte 19 = 0x$USB_CODING_HEX): iPod (USB bits OK; CarPlay bit/FEC checked by SI)" ;;
+        usb_full|charging_only|off)
+            echo "  WARN: 5F coding byte 19 (E2P 0x104 = 0x$USB_CODING_HEX) has USB=$USB_CODING, not iPod!"
+            echo "        Stock Smartphone Integrator refuses CarPlay (even wireless) unless USB=iPod."
+            echo "        Fix in GEM: M.I.B. -> patch_unit_aio -> carplay_activation -> CarPlay & Android Auto activation"
+            echo "        (writes coding only; no AIO flash needed if FEC 00060800 is already present)." ;;
+        *)
+            echo "  USB coding (5F byte 19): unreadable (verify USB=iPod in M.I.B. if CarPlay does not launch)" ;;
+    esac
+}
+
+# 5F long coding bytes 0..2 at E2P 0xF1..0xF3 (CodingImpl / CarCodingHelper):
+#   byte 0 low nibble  = carBrand (1 = Audi)
+#   byte 1 low nibble  = carClass, high nibble = carGeneration
+#   byte 2 low nibble  = carDerivate, high nibble = carDerivateSupplement (5=S, 6=RS)
+E2P_CAR_READ=${E2P_CAR_READ:-"on -f rcc /usr/apps/modifyE2P r F1 3"}
+read_car_name() {
+    CAR_NAME=Audi
+    CAR_CODING_HEX=
+    _cout=/tmp/carplay_e2p_car.$$
+    $E2P_CAR_READ > "$_cout" 2>/dev/null &
+    _cp=$!; _ci=0; _crc=0
+    while kill -0 "$_cp" 2>/dev/null && [ "$_ci" -lt 10 ]; do
+        sleep 1 & _cs=$!; wait "$_cs" 2>/dev/null || true
+        _ci=$((_ci + 1))
+    done
+    if kill -0 "$_cp" 2>/dev/null; then
+        kill "$_cp" 2>/dev/null || true
+        sleep 1
+        kill -9 "$_cp" 2>/dev/null || true
+        wait "$_cp" 2>/dev/null || true
+        rm -f "$_cout"
+        return 0
+    fi
+    wait "$_cp" 2>/dev/null || _crc=$?
+    if [ "$_crc" -ne 0 ]; then
+        rm -f "$_cout"
+        return 0
+    fi
+    _cfound=0; _cb0=; _cb1=; _cb2=
+    while read -r _caddr _crest || [ -n "${_caddr:-}" ]; do
+        case $_caddr in
+            0x*|0X*)
+                _ca=${_caddr#??}; _ca=${_ca%:}
+                while :; do case $_ca in 0?*) _ca=${_ca#0} ;; *) break ;; esac; done
+                case $_ca in
+                    f1|F1)
+                        _cn=0; _cbad=0
+                        _crest=${_crest%"$(printf '\r')"}
+                        for _ctok in $_crest; do
+                            _ctok=${_ctok%"$(printf '\r')"}
+                            while [ -n "$_ctok" ]; do
+                                _cb=${_ctok%"${_ctok#??}"}
+                                [ "${#_cb}" -eq 2 ] || { _cbad=1; break; }
+                                _ctok=${_ctok#??}
+                                case $_cb in
+                                    [0-9a-fA-F][0-9a-fA-F])
+                                        _cn=$((_cn + 1))
+                                        case $_cn in
+                                            1) _cb0=$_cb ;;
+                                            2) _cb1=$_cb ;;
+                                            3) _cb2=$_cb ;;
+                                            *) _cbad=1; break ;;
+                                        esac ;;
+                                    *) _cbad=1; break ;;
+                                esac
+                            done
+                            [ "$_cbad" -eq 0 ] || break
+                        done
+                        if [ "$_cbad" -eq 0 ] && [ "$_cn" -eq 3 ]; then
+                            _cfound=$((_cfound + 1))
+                        else
+                            _cfound=2; break
+                        fi ;;
+                esac ;;
+        esac
+    done < "$_cout"
+    rm -f "$_cout"
+    [ "$_cfound" -eq 1 ] || return 0
+    CAR_CODING_HEX="$_cb0 $_cb1 $_cb2"
+    _cbrand=${_cb0#?}
+    _cgen=${_cb1%?}; _ccls=${_cb1#?}
+    _csub=${_cb2%?}; _cder=${_cb2#?}
+    [ "$_cbrand" = 1 ] || return 0
+    case "$_ccls:$_cgen:$_cder:$_csub" in
+        2:7:6:5)                   CAR_NAME="Audi SQ2" ;;
+        2:7:6:*)                   CAR_NAME="Audi Q2" ;;
+        3:3:4:5|3:3:5:5)           CAR_NAME="Audi TTS" ;;
+        3:3:4:6|3:3:5:6)           CAR_NAME="Audi TT RS" ;;
+        3:3:4:*|3:3:5:*)           CAR_NAME="Audi TT" ;;
+        3:7:0:5|3:7:1:5|3:7:3:5|3:7:5:5) CAR_NAME="Audi S3" ;;
+        3:7:0:6|3:7:1:6|3:7:3:6|3:7:5:6) CAR_NAME="Audi RS3" ;;
+        3:7:0:*|3:7:1:*|3:7:3:*|3:7:5:*) CAR_NAME="Audi A3" ;;
+        3:*:6:5)                   CAR_NAME="Audi SQ3" ;;
+        3:*:6:6)                   CAR_NAME="Audi RS Q3" ;;
+        3:*:6:*)                   CAR_NAME="Audi Q3" ;;
+        4:2:6:5)                   CAR_NAME="Audi SQ5" ;;
+        4:2:6:*)                   CAR_NAME="Audi Q5" ;;
+        4:9:1:5|4:9:2:5)           CAR_NAME="Audi S4" ;;
+        4:9:1:6|4:9:2:6)           CAR_NAME="Audi RS4" ;;
+        4:9:1:*|4:9:2:*)           CAR_NAME="Audi A4" ;;
+        4:9:3:5|4:9:4:5|4:9:5:5)   CAR_NAME="Audi S5" ;;
+        4:9:3:6|4:9:4:6|4:9:5:6)   CAR_NAME="Audi RS5" ;;
+        4:9:3:*|4:9:4:*|4:9:5:*)   CAR_NAME="Audi A5" ;;
+        5:*:1:5|5:*:2:5)           CAR_NAME="Audi S6" ;;
+        5:*:1:6|5:*:2:6)           CAR_NAME="Audi RS6" ;;
+        5:*:1:*|5:*:2:*)           CAR_NAME="Audi A6" ;;
+        5:*:3:5)                   CAR_NAME="Audi S7" ;;
+        5:*:3:6)                   CAR_NAME="Audi RS7" ;;
+        5:*:3:*)                   CAR_NAME="Audi A7" ;;
+        6:*:*:5)                   CAR_NAME="Audi S8" ;;
+        6:*:*:*)                   CAR_NAME="Audi A8" ;;
+        7:2:4:*|7:2:5:*)           CAR_NAME="Audi R8" ;;
+        7:3:6:5)                   CAR_NAME="Audi SQ7" ;;
+        7:3:6:*)                   CAR_NAME="Audi Q7" ;;
+        7:3:3:5)                   CAR_NAME="Audi SQ8" ;;
+        7:3:3:6)                   CAR_NAME="Audi RS Q8" ;;
+        7:3:3:*)                   CAR_NAME="Audi Q8" ;;
+    esac
+}
+
 train_field() {
-    t=$TRAIN; i=1
+    t=${TRAIN:-}; i=1
     while [ $i -lt "$1" ]; do case $t in *_*) t=${t#*_} ;; *) t= ;; esac; i=$((i+1)); done
     echo "${t%%_*}"
 }
@@ -191,7 +340,7 @@ java_jar() {
 
 train_verified() {
     case $TRAIN in
-        MHI2Q_US_AUG22_P5087|MHI2Q_US_AUG22_P5145|MHI2Q_ER_AUG22_P5092|MHI2Q_ER_AUG22_P5152|MHI2Q_JP_AUG22_P1017|MHI2Q_CN_AUG22_K1004|MHI2Q_CN_AUG22_P1404) return 0 ;;
+        MHI2Q_US_AUG22_P5087|MHI2Q_US_AUG22_P5145|MHI2Q_ER_AUG22_P5092|MHI2Q_ER_AUG22_P5152|MHI2Q_JP_AUG22_P1017|MHI2Q_CN_AUG22_K1004|MHI2Q_CN_AUG22_P1002|MHI2Q_CN_AUG22_P1301|MHI2Q_CN_AUG22_P1404) return 0 ;;
     esac
     return 1
 }
@@ -260,17 +409,33 @@ gate_audio() {
         amp_mode=stock
         echo "  WARN deva-ctrl-qc.so is stock -> AUDIO_AMP_MODE=stock (all upgrades off)"
     fi
+    sds_ext_recog=0
+    [ "$(train_field 2)" = ER ] && sds_ext_recog=1
+    read_car_name
+    if [ -n "${CAR_CODING_HEX:-}" ]; then
+        echo "  Vehicle name (5F coding 0xF1=$CAR_CODING_HEX): $CAR_NAME"
+    else
+        echo "  Vehicle name (5F coding 0xF1): unreadable -> $CAR_NAME"
+    fi
     [ -f "$ENV_FILE" ] || { echo "  WARN no $ENV_FILE to update audio profile"; return 0; }
     tmp=$ENV_FILE.carplay-new.$$
     : > "$tmp" || { echo "FAILED create $tmp"; return 1; }
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             "export AUDIO_AMP_MODE="*) line="export AUDIO_AMP_MODE=$amp_mode" ;;
+            "export SDS_EXT_RECOGNIZER="*) line="export SDS_EXT_RECOGNIZER=$sds_ext_recog" ;;
+            "export CP_VEHICLE_DISPLAY_NAME="*) line="export CP_VEHICLE_DISPLAY_NAME=\"\${CP_VEHICLE_DISPLAY_NAME:-$CAR_NAME}\"" ;;
         esac
         printf '%s\n' "$line"
     done < "$ENV_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
     [ "$(grep -c '^export AUDIO_AMP_MODE=' "$tmp")" = 1 ] ||
         { rm -f "$tmp"; echo "FAILED: missing AUDIO_AMP_MODE in $ENV_FILE"; return 1; }
+    if [ "$(grep -c '^export SDS_EXT_RECOGNIZER=' "$tmp")" = 0 ]; then
+        printf 'export SDS_EXT_RECOGNIZER=%s\n' "$sds_ext_recog" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    if [ "$(grep -c '^export CP_VEHICLE_DISPLAY_NAME=' "$tmp")" = 0 ]; then
+        printf 'export CP_VEHICLE_DISPLAY_NAME="${CP_VEHICLE_DISPLAY_NAME:-%s}"\n' "$CAR_NAME" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
     chmod 644 "$tmp" && mv -f "$tmp" "$ENV_FILE" || { rm -f "$tmp"; echo "FAILED activate $ENV_FILE"; return 1; }
 }
 
@@ -309,6 +474,43 @@ apply_binpatch_opt() {
     case $? in 0|2|3) return 0 ;; *) return 1 ;; esac
 }
 
+# Read-only preflight when SI_BIN has no .carplay-stock yet: refuse already-modified
+# binaries unless a verifiable stock source (.usb-replug-stock or unique legacy 4-byte
+# re-arm site) can produce a clean .carplay-stock backup.
+check_si_live_preflight() {
+    if [ -L "$SI_BIN" ] || [ -L "$SI_BIN.usb-replug-stock" ]; then
+        echo "FAILED: refusing symlink for $SI_BIN or $SI_BIN.usb-replug-stock. Files preserved."
+        return 1
+    fi
+    if [ -e "$SI_BIN.carplay-stock" ] || [ -L "$SI_BIN.carplay-stock" ]; then
+        return 0
+    fi
+    [ -f "$SI_BIN" ] || return 0
+    find_mp || return 0
+    "$mp" -X heapsize=32M "$RES/stock_guard.py" --preflight-si "$SI_BIN" || {
+        echo "FAILED: $SI_BIN is already modified without a verifiable stock backup. Files preserved."
+        return 1
+    }
+    return 0
+}
+
+backup_si_stock() {
+    [ -e "$SI_BIN.carplay-stock" ] && return 0
+    if [ -L "$SI_BIN" ] || [ -L "$SI_BIN.usb-replug-stock" ]; then
+        echo "FAILED backup $SI_BIN.carplay-stock (refusing symlink)"
+        return 1
+    fi
+    find_mp || { echo "FAILED: cannot create stock backup for $SI_BIN (no micropython)"; return 1; }
+    _btmp=$SI_BIN.carplay-stock.tmp.$$
+    rm -f "$_btmp"
+    "$mp" -X heapsize=32M "$RES/stock_guard.py" --make-si-stock "$SI_BIN" "$_btmp" &&
+        chmod 755 "$_btmp" && mv -f "$_btmp" "$SI_BIN.carplay-stock" || {
+        rm -f "$_btmp"
+        echo "FAILED backup $SI_BIN.carplay-stock"
+        return 1
+    }
+}
+
 patch_si() {
     [ -f "$SI_BIN" ] || { echo "  WARN no $SI_BIN"; return 0; }
     if find_mp && [ -d "$RES/wireless" ] && [ -f "$RES/wireless_install.py" ]; then
@@ -317,12 +519,29 @@ patch_si() {
             return 0
         fi
     fi
-    apply_binpatch_opt smartphone_integrator "$SI_BIN" 755 "USB reconnect fix"
+    find_mp || { echo "  WARN no M.I.B. micropython - $SI_BIN stays stock"; return 0; }
+    rm -f "$SI_BIN.carplay-new"
+    "$mp" -X heapsize=8M "$RES/binpatch.py" smartphone_integrator "$SI_BIN" "$SI_BIN.carplay-new" >/dev/null; rc=$?
+    case $rc in
+        0) backup_si_stock || { rm -f "$SI_BIN.carplay-new"; return 1; }
+           chmod 755 "$SI_BIN.carplay-new" && mv -f "$SI_BIN.carplay-new" "$SI_BIN" || {
+               rm -f "$SI_BIN.carplay-new"; echo "FAILED activate $SI_BIN"; return 1
+           }
+           echo "  $SI_BIN (USB reconnect fix patched in)"
+           return 0 ;;
+        3) rm -f "$SI_BIN.carplay-new"
+           [ -e "$SI_BIN.carplay-stock" ] || backup_si_stock || return 1
+           echo "  $SI_BIN already has USB reconnect fix"
+           return 0 ;;
+        *) rm -f "$SI_BIN.carplay-new"
+           echo "  WARN $SI_BIN stays stock (USB reconnect fix unsupported on this firmware)"
+           return 0 ;;
+    esac
 }
 
 patch_airplay_decoder() { apply_binpatch_opt airplay_decoder "$AIRPLAY_LIB" 755 "depth-2 decoder queues"; }
 patch_mcd()             { apply_binpatch_opt mcd "$MCD_BIN" 755 "detector fan-out coalescing"; }
-patch_displaymanager()  { apply_binpatch_opt displaymanager "$DM_LIB" 755 "GLES2 SRC_OVER alpha blend"; }
+patch_displaymanager()  { apply_binpatch_opt displaymanager "$DM_LIB" 755 "GLES2 SRC_OVER alpha blend + KDK follow annotation"; }
 
 # ---- deva-ctrl-qc.so + Speaker_cal.acdb (5.1 or atomic 5.1.2 pair) -----------
 patch_deva() {
@@ -421,19 +640,57 @@ patch_deva() {
         fi
     fi
 
+    # Preflight ACDB before switching deva from 8ch to 6ch so we never leave a
+    # mixed 6ch deva + 8ch ACDB pair if the ACDB backup is missing or mv fails.
+    deva_was_8=0
+    acdb_was_8=0
+    if find_mp 2>/dev/null; then
+        if [ -f "$DEVA_LIB" ]; then
+            rm -f "$DEVA_LIB.carplay-chk"
+            "$mp" -X heapsize=8M "$RES/binpatch.py" deva_512 "$DEVA_LIB" "$DEVA_LIB.carplay-chk" >/dev/null 2>&1
+            [ $? = 3 ] && deva_was_8=1
+            rm -f "$DEVA_LIB.carplay-chk"
+        fi
+        if [ -f "$ACDB_FILE" ]; then
+            rm -f "$ACDB_FILE.carplay-chk"
+            "$mp" -X heapsize=8M "$RES/binpatch.py" acdb_512 "$ACDB_FILE" "$ACDB_FILE.carplay-chk" >/dev/null 2>&1; acdb_chk=$?
+            rm -f "$ACDB_FILE.carplay-chk"
+            if [ "$acdb_chk" = 3 ]; then
+                acdb_was_8=1
+                if [ ! -f "$ACDB_FILE.carplay-stock" ]; then
+                    echo "FAILED rollback: $ACDB_FILE is 8ch (5.1.2) but $ACDB_FILE.carplay-stock is missing"
+                    return 1
+                fi
+            elif [ "$acdb_chk" != 0 ] && [ -f "$ACDB_FILE.carplay-stock" ]; then
+                echo "  WARN $ACDB_FILE check returned rc=$acdb_chk; leaving ACDB untouched"
+            fi
+        fi
+    fi
+    deva_prev_tmp=
+    if [ "$deva_was_8" = 1 ] && [ "$acdb_was_8" = 1 ]; then
+        deva_prev_tmp=$DEVA_LIB.carplay-prev8.$$
+        cp -p "$DEVA_LIB" "$deva_prev_tmp" || { rm -f "$deva_prev_tmp"; echo "FAILED rollback: could not snapshot $DEVA_LIB"; return 1; }
+    fi
     apply_binpatch deva "$DEVA_LIB" 755 "6ch PCM + 48kHz nav + 24kHz voice/calls" deva_512; rc=$?
     case $rc in
         0|3) DEVA_PATCHED=1; DEVA_CHANNELS=6 ;;
-        1)   return 1 ;;
+        1)   [ -n "$deva_prev_tmp" ] && rm -f "$deva_prev_tmp"; return 1 ;;
+        *)
+            [ -n "$deva_prev_tmp" ] && rm -f "$deva_prev_tmp"
+            if [ "$deva_was_8" = 1 ]; then
+                echo "FAILED rollback: $DEVA_LIB stays 8ch (5.1.2) while 6ch patch failed (rc=$rc)"
+                return 1
+            fi ;;
     esac
-    if [ -f "$ACDB_FILE.carplay-stock" ] && [ -f "$ACDB_FILE" ]; then
-        rm -f "$ACDB_FILE.carplay-chk"
-        "$mp" -X heapsize=8M "$RES/binpatch.py" acdb_512 "$ACDB_FILE" "$ACDB_FILE.carplay-chk" >/dev/null 2>&1; acdb_chk=$?
-        rm -f "$ACDB_FILE.carplay-chk"
-        if [ "$acdb_chk" = 3 ]; then
-            mv -f "$ACDB_FILE.carplay-stock" "$ACDB_FILE" && echo "  restored $ACDB_FILE (5.1)"
+    if [ "$acdb_was_8" = 1 ]; then
+        if ! mv -f "$ACDB_FILE.carplay-stock" "$ACDB_FILE"; then
+            [ -n "$deva_prev_tmp" ] && { mv -f "$deva_prev_tmp" "$DEVA_LIB" 2>/dev/null || rm -f "$deva_prev_tmp"; }
+            echo "FAILED rollback: could not restore stock $ACDB_FILE (5.1); restored prior $DEVA_LIB"
+            return 1
         fi
+        echo "  restored $ACDB_FILE (5.1)"
     fi
+    [ -n "$deva_prev_tmp" ] && rm -f "$deva_prev_tmp"
     return 0
 }
 
@@ -516,6 +773,13 @@ ncm_lua() {
     done < "$1" > "$2" || return 1
     [ $n_start = 1 ] && { [ $block = 1 ] || [ $n_stop = 1 ]; }
 }
+# Backup from a known stock copy. The rename keeps a power cut from leaving half a backup,
+# which the uninstaller would then restore.
+backup_from() {
+    _btmp=$2.carplay-stock.tmp.$$
+    cp "$1" "$_btmp" && chmod $(mode_for "$2") "$_btmp" && sync && mv -f "$_btmp" "$2.carplay-stock" ||
+        { rm -f "$_btmp"; echo "FAILED backup $2"; return 1; }
+}
 patch_ncm() {
     ok=1
     for dest in $NCM_SCRIPTS; do
@@ -527,8 +791,7 @@ patch_ncm() {
     [ $ok = 1 ] && for dest in $NCM_SCRIPTS; do
         n=${dest##*/}
         if [ ! -e "$dest.carplay-stock" ]; then
-            cp "$RES/ncm/stock/$n" "$dest.carplay-stock" && chmod $(mode_for "$dest") "$dest.carplay-stock" ||
-                { echo "FAILED backup $dest"; rm -f "$dest.carplay-stock"; return 1; }
+            backup_from "$RES/ncm/stock/$n" "$dest" || return 1
         fi
         if same_text "$dest" "$RES/ncm/payload/$n"; then echo "  $dest already fenced"; continue; fi
         tmp=$dest.carplay-new.$$
@@ -546,8 +809,7 @@ patch_ncm() {
         src=$dest
         grep -q 'stopncm.sh carplay0' "$dest" && src=$RES/ncm/stock/${dest##*/}
         grep -q 'iopkt_instance .. " $(busno)' "$dest" && src=$RES/ncm/stock/${dest##*/}
-        cp "$src" "$dest.carplay-stock" && chmod $(mode_for "$dest") "$dest.carplay-stock" ||
-            { echo "FAILED backup $dest"; rm -f "$tmp" "$dest.carplay-stock"; return 1; }
+        backup_from "$src" "$dest" || { rm -f "$tmp"; return 1; }
     fi
     chmod $(mode_for "$dest") "$tmp" && mv -f "$tmp" "$dest" || { echo "FAILED install $dest"; rm -f "$tmp"; return 1; }
     echo "  $dest (NCM commands patched)"
@@ -637,11 +899,19 @@ del_ids() {
     done
     printf '%s\n' "$l"
 }
-DIO_SENT_IDS="0x5000 0x5002 0xAE00 0xAE02 0xFFFB 0x4154 0x4157 0x415B 0x415C 0x415D 0x415F 0x4160 0x4170 0x5200 0x5203 0xA101 0xAD00 0xAD02 0xAD03"
-DIO_RECV_IDS="0x5001 0xAE01 0xFFFA 0xFFFC 0x4155 0x4158 0x4171 0x5201 0x5202 0x5204 0xA100 0xA102 0xAD01 0xAD04"
+DIO_SENT_IDS="0x5000 0x5002 0xAE00 0xAE02 0xFFFB 0x4154 0x4157 0x415B 0x415C 0x415D 0x415F 0x4160 0x4170 0x5200 0x5203 0xA101 0xAD00 0xAD02 0xAD03 0x10DA 0x10DC 0x10DD"
+DIO_RECV_IDS="0x5001 0xAE01 0xFFFA 0xFFFC 0x4155 0x4158 0x4171 0x5201 0x5202 0x5204 0xA100 0xA102 0xAD01 0xAD04 0x10DB"
 add_nmea_speed() {
+    # Only the last hex digit changes. No $((0x...)): the unit's shell rejects hex numbers.
     l=$1; pre=${l%%\"nmea\":\"*}; v=${l#*\"nmea\":\"}; rest=${v#*\"}; v=${v%%\"*}
-    case $v in 0x[0-9A-Fa-f]*) printf '%s"nmea":"0x%04X"%s\n' "$pre" $((v | 8)) "$rest" ;; *) printf '%s\n' "$l" ;; esac
+    case $v in
+        0x|0x*[!0-9A-Fa-f]*) ;;
+        0x*)
+            d=${v#"${v%?}"}; v=${v%?}
+            case $d in 0) d=8 ;; 1) d=9 ;; 2) d=A ;; 3) d=B ;; 4) d=C ;; 5) d=D ;; 6) d=E ;; 7) d=F ;; esac
+            l=$pre'"nmea":"'$v$d'"'$rest ;;
+    esac
+    printf '%s\n' "$l"
 }
 patch_dio() {
     [ -f "$DIO" ] || { echo "  WARN no $DIO - route guidance will not arrive"; return 0; }
@@ -668,11 +938,16 @@ patch_dio() {
     n=0; want=0
     for id in $DIO_SENT_IDS $DIO_RECV_IDS; do want=$((want+1)); grep -q "\"$id\"" "$tmp" && n=$((n+1)); done
     [ "$n" = "$want" ] || { echo "  WARN dio_manager.json: only $n/$want IDs after edit; left as-is"; rm -f "$tmp"; return 1; }
+    nmea_note=" (nmea +PASCD)"
+    if ! grep -q '"nmea":"0x[0-9A-Fa-f]*[89A-Fa-f]"' "$tmp"; then
+        echo "  WARN dio_manager.json: nmea PASCD bit not set (missing or unexpected nmea line)"
+        nmea_note=""
+    fi
     if [ "$(cat "$tmp")" = "$(cat "$DIO")" ]; then
         rm -f "$tmp"; echo "  dio_manager.json IDs already registered"; return 0
     fi
     backup_once "$DIO" "$DIO.carplay-stock" || { rm -f "$tmp"; return 1; }
-    chmod 644 "$tmp" && mv -f "$tmp" "$DIO" && echo "  dio_manager.json: all hook message IDs registered (nmea +PASCD)"
+    chmod 644 "$tmp" && mv -f "$tmp" "$DIO" && echo "  dio_manager.json: all hook message IDs registered$nmea_note"
 }
 
 # ---- lang_data.zip: CarPlay MMI labels (preserves foreign slots; idempotent) -
@@ -853,17 +1128,19 @@ patch_wireless() {
     install_one "$ap_profile" "$AIRPLAY_PROFILE" 644; rc=$?; rm -f "$ap_profile"
     [ "$rc" -eq 0 ] || return 1
 
-    # Always patch wireless btstack & SI from clean .carplay-stock backups.
-    backup_once "$BT_BIN" "$BT_BIN.carplay-stock" || return 1
-    backup_once "$SI_BIN" "$SI_BIN.carplay-stock" || return 1
+    # Always patch wireless btstack & SI from clean .carplay-stock backups when
+    # present, deferring backup creation until activation so a failed first-time
+    # staging never leaves .carplay-stock behind and suppresses the retry reset.
+    bt_src=$BT_BIN; [ -e "$BT_BIN.carplay-stock" ] && bt_src=$BT_BIN.carplay-stock
+    si_src=$SI_BIN; [ -e "$SI_BIN.carplay-stock" ] && si_src=$SI_BIN.carplay-stock
     mkdir -p "$SI_WIRELESS_DIR" || { echo "FAILED mkdir $SI_WIRELESS_DIR"; return 1; }
     rm -f "$BT_BIN.carplay-new" "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new"
 
     # Stage all dependencies BEFORE activating live btstack or SI launcher.
-    "$mp" -X heapsize=32M "$RES/btstack_patcher.py" patch "$WDIR" "$BT_BIN.carplay-stock" "$BT_BIN.carplay-new" ||
+    "$mp" -X heapsize=32M "$RES/btstack_patcher.py" patch "$WDIR" "$bt_src" "$BT_BIN.carplay-new" ||
         { rm -f "$BT_BIN.carplay-new"; echo "FAILED on-device btstack graft"; return 1; }
     chmod 755 "$BT_BIN.carplay-new" || { rm -f "$BT_BIN.carplay-new"; return 1; }
-    "$mp" -X heapsize=32M "$RES/si_wireless_patcher.py" patch "$SI_BIN.carplay-stock" "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new" ||
+    "$mp" -X heapsize=32M "$RES/si_wireless_patcher.py" patch "$si_src" "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new" ||
         { rm -f "$BT_BIN.carplay-new" "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new"; echo "FAILED on-device wireless SI patch"; return 1; }
     chmod 755 "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new" &&
         mv -f "$SI_WIRELESS_DIR/smartphone_integrator.carplay-new" "$SI_WIRELESS_DIR/smartphone_integrator" ||
@@ -878,17 +1155,47 @@ patch_wireless() {
     mkdir -p "$WIRELESS_PAIRING_DIR" && chmod 700 "$WIRELESS_DIR" "$WIRELESS_PAIRING_DIR" ||
         { rm -f "$BT_BIN.carplay-new"; echo "FAILED prepare $WIRELESS_PAIRING_DIR"; return 1; }
     install_mfi_identity || { rm -f "$BT_BIN.carplay-new"; return 1; }
+    bt_had_backup=0; [ -e "$BT_BIN.carplay-stock" ] && bt_had_backup=1
+    si_had_backup=0; [ -e "$SI_BIN.carplay-stock" ] && si_had_backup=1
+    backup_once "$BT_BIN" "$BT_BIN.carplay-stock" || { rm -f "$BT_BIN.carplay-new"; return 1; }
+    backup_si_stock || {
+        [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
+        rm -f "$BT_BIN.carplay-new"
+        return 1
+    }
     if [ -f "$BOOT_SH" ]; then
-        /bin/sh "$WDIR/hooks/rc_local_manage.sh" install "$RC_LOCAL" "$BOOT_SH" ||
-            { rm -f "$BT_BIN.carplay-new"; echo "FAILED wireless autostart install ($RC_LOCAL / $BOOT_SH)"; return 1; }
+        /bin/sh "$WDIR/hooks/rc_local_manage.sh" install "$RC_LOCAL" "$BOOT_SH" || {
+            [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
+            [ "$si_had_backup" = 0 ] && rm -f "$SI_BIN.carplay-stock"
+            rm -f "$BT_BIN.carplay-new"
+            echo "FAILED wireless autostart install ($RC_LOCAL / $BOOT_SH)"
+            return 1
+        }
     else
-        /bin/sh "$WDIR/hooks/rc_local_manage.sh" install "$RC_LOCAL" ||
-            { rm -f "$BT_BIN.carplay-new"; echo "FAILED wireless autostart install ($RC_LOCAL)"; return 1; }
+        /bin/sh "$WDIR/hooks/rc_local_manage.sh" install "$RC_LOCAL" || {
+            [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
+            [ "$si_had_backup" = 0 ] && rm -f "$SI_BIN.carplay-stock"
+            rm -f "$BT_BIN.carplay-new"
+            echo "FAILED wireless autostart install ($RC_LOCAL)"
+            return 1
+        }
     fi
-
-    mv -f "$BT_BIN.carplay-new" "$BT_BIN" || { rm -f "$BT_BIN.carplay-new"; echo "FAILED activate $BT_BIN"; return 1; }
+    mv -f "$BT_BIN.carplay-new" "$BT_BIN" || {
+        [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
+        [ "$si_had_backup" = 0 ] && rm -f "$SI_BIN.carplay-stock"
+        rm -f "$BT_BIN.carplay-new"
+        if [ -f "$BOOT_SH" ]; then
+            /bin/sh "$WDIR/hooks/rc_local_manage.sh" rollback "$RC_LOCAL" "$BOOT_SH" 2>/dev/null || true
+        else
+            /bin/sh "$WDIR/hooks/rc_local_manage.sh" rollback "$RC_LOCAL" 2>/dev/null || true
+        fi
+        echo "FAILED activate $BT_BIN (rolled back autostart)"
+        return 1
+    }
     install_one "$WDIR/si_startup" "$SI_BIN" 755 || {
-        [ -e "$BT_BIN.carplay-stock" ] && cp -p "$BT_BIN.carplay-stock" "$BT_BIN" 2>/dev/null || true
+        [ -e "$BT_BIN.carplay-stock" ] && cp -p "$BT_BIN.carplay-stock" "$BT_BIN" 2>/dev/null &&
+            [ "$bt_had_backup" = 0 ] && rm -f "$BT_BIN.carplay-stock"
+        [ "$si_had_backup" = 0 ] && rm -f "$SI_BIN.carplay-stock"
         if [ -f "$BOOT_SH" ]; then
             /bin/sh "$WDIR/hooks/rc_local_manage.sh" rollback "$RC_LOCAL" "$BOOT_SH" 2>/dev/null || true
         else
@@ -900,12 +1207,6 @@ patch_wireless() {
     rm -rf /mnt/app/root/si-wireless-stage2 /mnt/app/root/hooks/mhi2q_mdns_probe /mnt/app/root/hooks/pf_reload_wireless.sh
     WIRELESS_ACTIVE=1
     echo "  Wireless CarPlay installed (btstack + SI + daemon + rc.local autostart)"
-    if [ -r /tmp/uaputl.cfg ] && awk -F= '
-        /^[ \t]*BroadcastSSID[ \t]*=/ { v = $2; gsub(/["'\'' \t]/, "", v); if (v == "0") found = 1 }
-        END { exit !found }
-    ' /tmp/uaputl.cfg 2>/dev/null; then
-        echo "  WARN: /tmp/uaputl.cfg has BroadcastSSID=0 (hidden SSID); enable SSID broadcast in MMI Wi-Fi settings for Wireless CarPlay"
-    fi
 }
 
 uninstall_wireless() {
@@ -1046,15 +1347,25 @@ prepare_wireless_and_flush() {
         fi
     fi
     if [ "$WIRELESS_ACTIVE" = 1 ]; then
+        cfg_file=${CARPLAY_UAPUTL_CFG:-/tmp/uaputl.cfg}
         if run_install_prep --timeout 5000 --enable-wifi 1; then
-            echo "  enabled Wi-Fi AP hotspot via DSIWLAN (role=AP, RF=on)"
-            cfg_wait=${CARPLAY_WIFI_WAIT:-8}; cfg_file=${CARPLAY_UAPUTL_CFG:-/tmp/uaputl.cfg}; w_i=0
+            echo "  enabled Wi-Fi AP hotspot via DSIWLAN (role=AP, RF=on, SSID broadcast=on)"
+            cfg_wait=${CARPLAY_WIFI_WAIT:-8}; w_i=0
             while [ ! -r "$cfg_file" ] && [ "$w_i" -lt "$cfg_wait" ]; do sleep 1; w_i=$((w_i + 1)); done
             [ "$cfg_wait" -gt 0 ] && [ -r "$cfg_file" ] && sleep 1
         else
             resolve_install_prep
-            [ -n "$PREP_BIN" ] && echo "  WARN could not enable Wi-Fi AP via DSIWLAN (check MMI Wi-Fi hotspot setting)"
+            [ -n "$PREP_BIN" ] && echo "  WARN could not enable Wi-Fi AP / SSID broadcast via DSIWLAN (check MMI Wi-Fi hotspot settings)"
         fi
+        if [ -r "$cfg_file" ] && awk -F= '
+            /^[ \t]*BroadcastSSID[ \t]*=/ { v = $2; gsub(/["'\'' \t]/, "", v); if (v == "0") found = 1 }
+            END { exit !found }
+        ' "$cfg_file" 2>/dev/null; then
+            echo "  WARN: $cfg_file has BroadcastSSID=0 (hidden SSID); enable SSID broadcast in MMI Wi-Fi settings for Wireless CarPlay"
+        fi
+        LD_LIBRARY_PATH=/mnt/app/eso/lib:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/usr/lib \
+            IPL_CONFIG_DIR=/mnt/system/etc/eso/production \
+            wifi_apply_defaults || { echo "  ERROR could not apply Wi-Fi defaults"; return 1; }
     fi
     if run_install_prep --timeout 8000 --flush-db 1; then
         echo "  flushed Persistence database via DSIPersistence.flushSQLDatabase()"
@@ -1068,6 +1379,9 @@ prepare_wireless_and_flush() {
 
 # ---- Main --------------------------------------------------------------------
 echo "custom.sh: CarPlay $ACTION"
+if [ "$ACTION" = install ]; then
+    . "$RES/installer_wifi.sh" || exit 1
+fi
 if [ -f "$RES/build_info.txt" ]; then
     while IFS='=' read -r _k _v; do
         case $_k in
@@ -1076,6 +1390,7 @@ if [ -f "$RES/build_info.txt" ]; then
         esac
     done < "$RES/build_info.txt"
 fi
+single_run || exit 1
 echo "Remounting app and system read-write..."
 mount -uw /mnt/app    2>/dev/null || true
 mount -uw /mnt/system 2>/dev/null || true
@@ -1096,6 +1411,9 @@ install)
         echo "FAILED: this patch is for Audi MHI2Q units only - nothing was changed"
         rm -f "$LIST"; exit 1
     fi
+    repair_legacy_si_stock || { rm -f "$LIST"; exit 1; }
+    check_stock || { rm -f "$LIST"; exit 1; }
+    check_si_live_preflight || { rm -f "$LIST"; exit 1; }
     if ! train_verified; then
         if [ ! -f "$OLD_FW_MARK" ]; then
             : > "$OLD_FW_MARK"
@@ -1112,7 +1430,8 @@ UPDATE THE HEAD UNIT TO THE LATEST
 FIRMWARE FOR YOUR REGION FIRST:
   MHI2Q_US_AUG22_P5087 (MU1316)
   MHI2Q_ER_AUG22_P5092 / P5152 (MU1329)
-  MHI2Q_CN_AUG22_K1004 (MU1003) / P1404 (MU1404)
+  MHI2Q_CN_AUG22_K1004 (MU1003) / P1002 (MU1002)
+  MHI2Q_CN_AUG22_P1301 (MU1301) / P1404 (MU1404)
   MHI2Q_JP_AUG22_P1017 (MU1017)
 
 ON OLDER FIRMWARE THE MMI CAN STAY
@@ -1166,7 +1485,8 @@ EOF
         fi
         echo "  WARN another CarPlay mod is installed ($MODS) - installing anyway (second run)"
     fi
-    wifi_runtime_action check || { rm -f "$LIST"; exit 1; }
+    clean_leftovers
+    wifi_runtime_action check && record_train || { rm -f "$LIST"; exit 1; }
     rm -f /mnt/app/root/hooks/carplay_pf_dynamic.enabled /mnt/app/root/hooks/carplay_pf_watch
 
     JAVA_JAR=$(java_jar)
@@ -1201,6 +1521,12 @@ EOF
     done < "$LIST"
     rm -f "$LIST"
 
+    # Remove obsolete scene_masknet_c.bin superseded by unified scene_masknet_v2.bin.
+    if [ -e /mnt/app/root/hooks/scene_masknet_c.bin ]; then
+        rm -f /mnt/app/root/hooks/scene_masknet_c.bin &&
+            echo "  removed obsolete /mnt/app/root/hooks/scene_masknet_c.bin"
+    fi
+
     # Remove conflicting M.I.B. NavActiveIgnore jars (zeroes CarPlay AppState ownership).
     for j in NavActiveIgnore.jar navignore_audi.jar navignore_vw.jar; do
         j=/mnt/app/eso/hmi/lsd/jars/$j
@@ -1219,9 +1545,15 @@ EOF
     patch_mcd || { sync; exit 1; }
     patch_mcd_conf || { sync; exit 1; }
 
+    PENDING_RESET_MARK="$WIRELESS_DIR/.pending-reset"
     FRESH_WIRELESS=0
-    [ ! -e "$BT_BIN.carplay-stock" ] && FRESH_WIRELESS=1
+    if [ ! -e "$BT_BIN.carplay-stock" ] || [ -e "$PENDING_RESET_MARK" ]; then
+        FRESH_WIRELESS=1
+    fi
     patch_wireless || { sync; exit 1; }
+    if [ "$FRESH_WIRELESS" = 1 ] && [ "$WIRELESS_ACTIVE" = 1 ]; then
+        : > "$PENDING_RESET_MARK" 2>/dev/null || true
+    fi
     patch_json || { sync; exit 1; }
     patch_ncm || { sync; exit 1; }
     patch_pf || { sync; exit 1; }
@@ -1242,6 +1574,8 @@ EOF
     case "${2:-}" in --reset-pairings) WANT_RESET_PAIRINGS=1 ;; esac
     [ -e "$D/reset_pairings" ] || [ -e "$D/reset_pairings.txt" ] && WANT_RESET_PAIRINGS=1
     prepare_wireless_and_flush "$WANT_RESET_PAIRINGS" || { sync; exit 1; }
+    rm -f "$PENDING_RESET_MARK"
+    check_usb_coding
 
     sync
     echo "========================================"
@@ -1277,6 +1611,10 @@ reset-pairings)
     ;;
 
 uninstall)
+    read_train
+    repair_legacy_si_stock || { rm -f "$LIST"; exit 1; }
+    check_stock || { rm -f "$LIST"; exit 1; }
+    clean_leftovers
     RESTORE_FAIL=0
     # Restore stock SI first before uninstall_wireless removes $SI_WIRELESS_DIR.
     if [ -e "$SI_BIN.carplay-stock" ]; then
@@ -1295,6 +1633,7 @@ uninstall)
     fi
     if [ "$RESTORE_FAIL" = 0 ]; then
         uninstall_wireless
+        rm -f "$STOCK_TRAIN"
         rm -f /mnt/app/root/hooks/carplay_pf_dynamic.enabled /mnt/app/root/hooks/carplay_pf_watch \
               /mnt/app/eso/hmi/lsd/images/carplay_dolby_atmos.png \
               /mnt/app/eso/hmi/lsd/images/carplay_badge_20.png \
@@ -1309,9 +1648,6 @@ uninstall)
             esac
             rm -f "$dest" "$dest.carplay-stock"
         done < "$LIST"
-        rm -f "$SI_BIN.carplay-new" "$BT_BIN.carplay-new" "$AIRPLAY_LIB.carplay-new" \
-              "$DEVA_LIB.carplay-new" "$ACDB_FILE.carplay-new" "$DM_LIB.carplay-new" \
-              "$MCD_BIN.carplay-new" "$LANG_ZIP.carplay-new"
         rm -rf /mnt/persist/var/app/carplay_altscreen /mnt/persist/var/app/carplay_maneuver
     fi
     rm -f "$LIST"

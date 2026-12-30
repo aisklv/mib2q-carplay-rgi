@@ -24,6 +24,7 @@ fi
 OWNED="/mnt/app/root/hooks/libcarplay_hook.so
 /mnt/app/root/hooks/libcarplay_apac.so
 /mnt/app/root/hooks/scene_masknet_c.bin
+/mnt/app/root/hooks/scene_masknet_v2.bin
 /mnt/app/root/hooks/maneuver_render
 /mnt/app/root/hooks/altscreen_render
 /mnt/app/root/hooks/flag_atlas.rgba
@@ -56,9 +57,24 @@ OWNED="/mnt/app/root/hooks/libcarplay_hook.so
 /tmp/carplay_verbose"
 
 echo "custom.sh: CarPlay uninstall"
+RES=$D/carplay
+SI_BIN=/mnt/app/eso/bin/apps/smartphone_integrator
+BT_BIN=/mnt/app/eso/bin/apps/btstack
+WIFI_SO=/mnt/app/armle/lib/dll/devnp-mrvl_wlan-sdiorm.so
+STOCK_TRAIN=/mnt/app/root/.carplay-stock-train
+STOCK_TMP=/tmp/
+APP_DIR=/mnt/app/
+ETC_DIR=/mnt/system/etc/
+RUN_DIR=/ramdisk/
+. "$RES/stock_guard.sh" || exit 1
+single_run || exit 1
+read_train
+repair_legacy_si_stock || exit 1
+check_stock || exit 1
 echo "Remounting app and system read-write..."
 mount -uw /mnt/app    2>/dev/null || true
 mount -uw /mnt/system 2>/dev/null || true
+clean_leftovers
 
 # 0. roll back Wireless CarPlay autostart in rc.local + boot.sh before removing helpers.
 RCM=
@@ -80,7 +96,6 @@ fi
 # 1. restore critical firmware/system backups explicitly first (never depend solely on recursive
 #    find succeeding on every unrelated subdirectory under /mnt/app or /mnt/system).
 RESTORE_FAIL=0
-SI_BIN=/mnt/app/eso/bin/apps/smartphone_integrator
 for orig in \
     "$SI_BIN" \
     /mnt/app/eso/bin/apps/btstack \
@@ -124,6 +139,7 @@ fi
 
 # 2. remove the files we own (no stock backup for these) only when critical restores succeeded.
 if [ "$RESTORE_FAIL" = 0 ]; then
+    rm -f "$STOCK_TRAIN"
     for f in $OWNED; do
         [ -e "$f" ] && rm -f "$f" && echo "  removed $f"
     done
@@ -131,12 +147,7 @@ if [ "$RESTORE_FAIL" = 0 ]; then
     # and renderers' GL program-binary cache (common/gl_program_cache.h)
     rm -rf /mnt/app/root/si-wireless /mnt/app/root/si-wireless-stage2 /mnt/app/root/hooks/mfi \
            /mnt/persist/carplay /mnt/persist/var/app/carplay_altscreen /mnt/persist/var/app/carplay_maneuver
-    rm -f "$SI_BIN.carplay-new" /mnt/app/eso/bin/apps/btstack.carplay-new \
-          /mnt/app/eso/lib/libairplay.so.carplay-new /mnt/app/eso/lib/libdm_modMain.so.carplay-new \
-          /mnt/app/armle/lib/dll/deva-ctrl-qc.so.carplay-new /mnt/system/etc/acdb/mmx2_8064/Speaker_cal.acdb.carplay-new \
-          /mnt/app/armle/usr/sbin/mcd.carplay-new \
-          /mnt/app/eso/hmi/lsd/jars/lang_data.zip.carplay-new \
-          /mnt/persist/.carplay_dio_generation /mnt/persist/.carplay_dio_owner.lock \
+    rm -f /mnt/persist/.carplay_dio_generation /mnt/persist/.carplay_dio_owner.lock \
           /mnt/persist/.carplay_dio_wired_priority.lock /mnt/persist/.carplay_mdns_runtime.lock \
           /mnt/persist/.carplay_si_adapter.lock \
           /ramdisk/var/run/.carplay_dio_generation /ramdisk/var/run/.carplay_dio_owner.lock \

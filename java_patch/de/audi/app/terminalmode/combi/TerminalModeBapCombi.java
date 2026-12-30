@@ -84,6 +84,8 @@ public class TerminalModeBapCombi implements ITerminalModeComponent {
         }
         this.clearClusterIfOwned("deinit");
         this.eventListener.suspendPresentation();
+        try { com.luka.carplay.applinks.CarPlayPresetHandler.shutdown(); }
+        catch (Throwable t) { /* optional lifecycle cleanup */ }
         try { com.luka.carplay.core.CarPlayApp.onDeactivateAndWait(); }
         catch (Throwable t) { /* optional lifecycle cleanup */ }
         try { com.luka.carplay.coverart.CoverArt.getInstance().stop(this.eventListener); }
@@ -522,14 +524,14 @@ public class TerminalModeBapCombi implements ITerminalModeComponent {
                     lastLoggedMismatch = false;
                 } else if (metadataFromCarPlay && art.hasCoverArt() && !lastLoggedMismatch) {
                     lastLoggedMismatch = true;
-                    com.luka.carplay.framework.Log.i("CoverArt",
+                    com.luka.carplay.framework.Log.w("CoverArt",
                         "BAP cover mismatch: titleLen=" + currentTitle.length()
                         + " artistLen=" + currentArtist.length()
                         + " artId=" + art.getArtId());
                 }
             }
             boolean differs = path == null ? shownPath != null
-                    : shownPath == null || coverId != lastCoverId;
+                    : shownPath == null || coverId != lastCoverId || !path.equals(shownPath);
             if (mayHold && metadataFromCarPlay && differs && (path == null || provisional)) {
                 if (!holding) startHold();
                 if (holding) {
@@ -540,6 +542,15 @@ public class TerminalModeBapCombi implements ITerminalModeComponent {
                 }
             }
             cancelHold();
+            if (!mayHold && metadataFromCarPlay && path == null && currentTitle.length() > 0) {
+                com.luka.carplay.framework.Log.w("CoverArt",
+                    "BAP cover missing after hold: titleLen=" + currentTitle.length()
+                    + " artistLen=" + currentArtist.length()
+                    + " artHas=" + art.hasCoverArt()
+                    + " artProvisional=" + art.isProvisional()
+                    + " artId=" + art.getArtId());
+            }
+            if (artworkUpdate && !differs) return;
             int id = 0;
             if (path != null) {
                 if (coverId != lastCoverId) {

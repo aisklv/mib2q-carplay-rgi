@@ -118,9 +118,12 @@ int scene_engine_init(struct scene_state *s, const struct scene_config *cfg)
         float f = s->freqs[k];
         s->hp[k] = scene_smoothstep(f, cfg->hp_hz, cfg->hp_hz + 60.0f);
         s->air[k] = air_lin * scene_smoothstep(f, 2000.0f, 2500.0f);
-        /* clear_512 height band shaping: matches J525 R276/R277 (HP 500 Hz) + R220/R221 (HP 870 Hz) */
-        s->ht_hp[k] = scene_smoothstep(f, 500.0f, 900.0f);
-        s->ht_air[k] = 0.22f * scene_smoothstep(f, 2500.0f, 4500.0f);
+        /* clear_512 height band shaping: matches J525 R276/R277 (HP 500 Hz) + R220/R221 (HP 870 Hz)
+         * with gentle upper shelf + adaptive HF taper and diffuse upper air. */
+        s->ht_hp_base[k]  = scene_smoothstep(f, 850.0f, 1600.0f) *
+                            (1.0f + 0.10f * scene_smoothstep(f, 2000.0f, 6000.0f));
+        s->ht_hf_taper[k] = scene_smoothstep(f, 2500.0f, 5000.0f);
+        s->ht_air[k]      = 0.14f * scene_smoothstep(f, 2000.0f, 4000.0f);
         s->same_sign[k] = f <= cfg->same_sign_below_hz;
         s->anc_band[k] = (f >= 600.0f) + (f >= 1900.0f);
         /* per-bin eligibility exponent: gamma_lo below the split when > 0, else gamma (1 = no sharpening) */
@@ -158,6 +161,8 @@ int scene_engine_init(struct scene_state *s, const struct scene_config *cfg)
     s->tx_scale = 1.0f;
     s->centre_scale = 1.0f;
     s->gate_on = 1;                                             /* the section gate (caller may disable; see reset_state) */
+    s->early_gate_on = 1;                                       /* clear_512 confirmed 304 ms early reopen when split vocal active */
+    s->height_use_trunk_voc = 0;                                /* default split-H; 1 selects trunk-H replay A/B */
     for (k = 0; k < SCENE_BINS + 3; k++) s->tx_top[k] = 1.0f;       /* the caller shapes it (stereo_upmix.c) */
     scene_rfft1024(s->window, s->XL, s->fft_scratch);                          /* builds the FFT tables before the audio thread */
     scene_engine_reset_state(s);
@@ -181,6 +186,8 @@ void scene_engine_reset_state(struct scene_state *s)
     s->delay_front = delay_front;
     s->blen = blen;
     s->anchor[0] = s->anchor[1] = s->anchor[2] = 1.0f;
+    s->ht_copy_keep = 1.0f;
+    s->mask_conf = 1.0f;
     /* the section gate (centre_vocal): the memset above cleared it like every smoother; the derived
      * constants are rebuilt and it starts open and idle, seeded from the first control.  gate_on sits
      * before PL on purpose: a caller-set switch that survives a reset (like centre_scale). */
@@ -207,6 +214,9 @@ void scene_engine_clear_mask(struct scene_state *s)
 {
     s->have_mask = 0;
     s->have_voc = 0;
+    s->have_voc_split = 0;
+    s->probe_hold = 0;
+    s->probe_hops_left = 0;
     s->centre_on = 0;
     s->voc_band = 0.0f;
     /* off = the smoothers of a stream that never had a mask: the next set_mask starts them from 0 */
@@ -215,9 +225,12 @@ void scene_engine_clear_mask(struct scene_state *s)
     memset(s->d_prot, 0, sizeof s->d_prot);
     memset(s->e_voc, 0, sizeof s->e_voc);
     memset(s->e_voc_gate, 0, sizeof s->e_voc_gate);
+    memset(s->e_voc_c, 0, sizeof s->e_voc_c);
+    s->e_split_band = 0.0f;
     /* the gate is centre state like e_voc: without rows it is inert, and the next stream re-seeds */
     s->gate_g = 1.0f; s->gate_state = 1; s->gate_cnt = 0; s->e_dif = 0.0f; s->e_sum = 0.0f;
     s->gate_seeded = 0;
+    s->mask_conf = 1.0f;
 }
 
 void scene_engine_set_mask(struct scene_state *s, const float *elig, const float *prot, int mask_bins)
@@ -249,8 +262,13 @@ void scene_engine_set_vocal(struct scene_state *s, const float *voc, const float
 {
     int i;
     s->centre_frac = frac > 0.0f ? (frac < 1.0f ? frac : 1.0f) : 0.0f;
-    s->have_voc = voc && mask_bins == s->mask_bins;
-    if (s->have_voc)
+    s->have_voc = voc && s->have_mask && mask_bins > 0 && mask_bins <= SCENE_MASK_BINS_MAX &&
+                  mask_bins == s->mask_bins;
+    if (s->have_voc) {
+        /* Plain vocal delivery must never retain a stale split row; paired callers
+         * immediately follow with scene_engine_set_vocal_split(), preserving probe_hold. */
+        s->have_voc_split = 0;
+        s->probe_hops_left = 0;
         for (i = 0; i < mask_bins; i++) {
             s->voc_row[i] = voc[i];
             /* a provider that has not caught up (NULL rows): own = voc keeps the ownership sum at
@@ -258,6 +276,46 @@ void scene_engine_set_vocal(struct scene_state *s, const float *voc, const float
             s->oth_row[i] = oth ? oth[i] : 0.0f;
             s->own_row[i] = own ? own[i] : voc[i];
         }
+    } else {
+        s->have_voc_split = 0;
+        s->probe_hold = 0;
+        s->probe_hops_left = 0;
+        memset(s->e_voc, 0, sizeof s->e_voc);
+        memset(s->e_voc_gate, 0, sizeof s->e_voc_gate);
+        memset(s->e_voc_c, 0, sizeof s->e_voc_c);
+        s->e_split_band = 0.0f;
+        s->voc_band = 0.0f;
+    }
+}
+
+void scene_engine_set_vocal_split(struct scene_state *s, const float *voc_split, int mask_bins, int probe_fresh)
+{
+    int i;
+    if (!s || !voc_split || !s->have_voc || mask_bins != s->mask_bins || mask_bins > SCENE_MASK_BINS_MAX) {
+        if (s) {
+            s->have_voc_split = 0;
+            s->probe_hold = 0;
+            s->probe_hops_left = 0;
+            memset(s->e_voc_c, 0, sizeof s->e_voc_c);
+            s->e_split_band = 0.0f;
+        }
+        return;
+    }
+    for (i = 0; i < mask_bins; i++) s->voc_split_row[i] = voc_split[i];
+    s->have_voc_split = 1;
+    if (probe_fresh) {
+        s->probe_hops_left = 2;
+    } else {
+        s->probe_hops_left = 0;
+        s->probe_hold = 0;
+    }
+}
+
+void scene_engine_clear_vocal_probe(struct scene_state *s)
+{
+    if (!s) return;
+    s->probe_hops_left = 0;
+    s->probe_hold = 0;
 }
 
 /* ----------------------------------------------------------------------------- one frame (_engine loop body)
@@ -272,7 +330,7 @@ void scene_engine_set_vocal(struct scene_state *s, const float *voc, const float
 typedef char scene_scratch_fits[6 * SCENE_BINS4 + 4 <= 4 * SCENE_NFFT ? 1 : -1];
 
 struct frame_scratch { float *PN, *PS, *w_member, *q_b, *a_scale, *pc_eff; };   /* [SCENE_BINS4] each */
-struct frame_ctx { int unmix, inst_on, prot_on, gamma_on; float eps_bin, m; };
+struct frame_ctx { int unmix, inst_on, prot_on, gamma_on; float eps_bin, m, m_raw; };
 
 /* statistics: 43 ms (Wiener scalar, slow pan), 8 ms (fast pan), 300 ms (direction); *bmax folds max(fPL + fPR) */
 static inline void stats_quad(struct scene_state *s, const scene_cpx *XL, const scene_cpx *XR, int k, int n, int first, scene_v4 *bmax)
@@ -468,11 +526,14 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
     w_front = cfg->front_follows_slow ? w_perm : w_bin;
     D = zero;
     if (fc->prot_on) {                                          /* duck D = duck_depth * protect (vocal/bass/drum-dominant cells) */
-        const scene_v4 p_now = v4_clip01(v4_gather_n(s->prot_row, s->mbin + k, n));
         scene_v4 dp = v4_ld_n(s->d_prot + k, n);
-        dp = v4_ema(dp, v4_sel(v4_gt(p_now, dp), v4_s(s->a_datt), v4_s(s->a_drel)), p_now);
-        v4_st_n(s->d_prot + k, dp, n);
+        if (s->mask_conf > 0.0f) {
+            const scene_v4 p_now = v4_clip01(v4_gather_n(s->prot_row, s->mbin + k, n));
+            dp = v4_ema(dp, v4_sel(v4_gt(p_now, dp), v4_s(s->a_datt), v4_s(s->a_drel)), p_now);
+            v4_st_n(s->d_prot + k, dp, n);
+        }
         D = v4_mul(v4_s(cfg->duck_depth), dp);
+        if (s->mask_conf < 1.0f) D = v4_mul(D, v4_s(s->mask_conf));
     }
     omD = v4_sub(one, D);
     /* the place transfers may duck deeper (duck_obj_ratio > 1) to keep a protected hard-panned source
@@ -535,18 +596,22 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
     if (fc->inst_on) {
         scene_v4 e_now = v4_clip01(v4_gather_n(s->elig_row, s->mbin + k, n)), ei, a_e, g_e;
         scene_v4 remLr, remLi, remRr, remRi, re, se;
-        if (cfg->inst_thresh > 0.0f)
-            e_now = v4_clip01(v4_div(v4_sub(e_now, v4_s(cfg->inst_thresh)), v4_s(1.0f - cfg->inst_thresh)));
-        if (fc->gamma_on)
-            e_now = pow_lanes(e_now, s->gamma_vec + k, n);
-        if (cfg->inst_long_tau_s > 0.0f) {                      /* long-term evidence gate */
-            const scene_v4 el = v4_ema(v4_ld_n(s->e_long + k, n), v4_s(s->a_long), e_now);
-            v4_st_n(s->e_long + k, el, n);
-            e_now = v4_mul(e_now, v4_smoothstep(el, cfg->inst_long_lo, cfg->inst_long_hi));
+        if (s->mask_conf > 0.0f) {
+            if (cfg->inst_thresh > 0.0f)
+                e_now = v4_clip01(v4_div(v4_sub(e_now, v4_s(cfg->inst_thresh)), v4_s(1.0f - cfg->inst_thresh)));
+            if (fc->gamma_on)
+                e_now = pow_lanes(e_now, s->gamma_vec + k, n);
+            if (cfg->inst_long_tau_s > 0.0f) {                      /* long-term evidence gate */
+                const scene_v4 el = v4_ema(v4_ld_n(s->e_long + k, n), v4_s(s->a_long), e_now);
+                v4_st_n(s->e_long + k, el, n);
+                e_now = v4_mul(e_now, v4_smoothstep(el, cfg->inst_long_lo, cfg->inst_long_hi));
+            }
+            ei = v4_ld_n(s->e_inst + k, n);
+            ei = v4_ema(ei, v4_sel(v4_gt(e_now, ei), v4_s(s->a_iatt), v4_s(s->a_irel)), e_now);
+            v4_st_n(s->e_inst + k, ei, n);
+        } else {
+            ei = v4_ld_n(s->e_inst + k, n);
         }
-        ei = v4_ld_n(s->e_inst + k, n);
-        ei = v4_ema(ei, v4_sel(v4_gt(e_now, ei), v4_s(s->a_iatt), v4_s(s->a_irel)), e_now);
-        v4_st_n(s->e_inst + k, ei, n);
         /* Keep rear gain re = g_e * ei O(ei) so weak mask residuals are not amplified, while
          * reducing front subtraction to se = 1 - sqrt(1 - re^2) because the unmasked (1 - ei)
          * and residual (1 - a_e)*ei front parts are collinear in the same STFT bin. */
@@ -576,11 +641,12 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
                     ei_use = v4_ema(ei, v4_s(s->place_commit), ei_tgt);
                 }
             }
+            if (s->mask_conf < 1.0f) ei_use = v4_mul(ei_use, v4_s(s->mask_conf));
             re = v4_mul(g_e, ei_use);
         }
         se = cfg->energy_conserving
             ? v4_sub(one, v4_sqrt(v4_max0(v4_sub(one, v4_mul(re, re)))))
-            : v4_mul(a_e, ei);
+            : v4_mul(a_e, s->mask_conf < 1.0f ? v4_mul(ei, v4_s(s->mask_conf)) : ei);
         instLr = v4_mul(remLr, re); instLi = v4_mul(remLi, re);
         instRr = v4_mul(remRr, re); instRi = v4_mul(remRi, re);
         subLr = v4_add(subLr, v4_mul(remLr, se)); subLi = v4_add(subLi, v4_mul(remLi, se));
@@ -589,6 +655,16 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
     /* ambient: the residual as the room, decorrelated between Ls and Rs */
     GA = v4_ld_n(s->GA + k, n);
     air = v4_ld_n(s->air + k, n);
+    /* On Intense (place_commit > 0), protect the >2 kHz rear air copy from centred vocal sibilants
+     * and snare crack using d_prot; Normal and standalone fixtures (place_commit == 0) stay bit-exact. */
+    if (s->place_commit > 0.0f && fc->prot_on) {
+        scene_v4 dp_air = v4_ld_n(s->d_prot + k, n);
+        if (s->mask_conf < 1.0f) dp_air = v4_mul(dp_air, v4_s(s->mask_conf));
+        {
+            const scene_v4 air_prot = v4_sub(one, v4_mul(v4_s(0.65f), dp_air));
+            air = v4_mul(air, v4_ema(one, v4_s(s->place_commit), air_prot));
+        }
+    }
     v4_ld2_n((const float *)(s->phL + k), n, &phLr, &phLi);
     v4_ld2_n((const float *)(s->phR + k), n, &phRr, &phRi);
     t1 = v4_mul(GA, bb);                                        /* GA * bb * u * (1 - D) */
@@ -621,7 +697,12 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
     rearRr = v4_add(v4_add(objRr, instRr), ambAirRr);
     rearRi = v4_add(v4_add(objRi, instRi), ambAirRi);
     if (cfg->wide_pair) {
-        const scene_v4 w_prot = fc->prot_on ? v4_sub(one, v4_ld_n(s->d_prot + k, n)) : omD;
+        scene_v4 w_prot = omD;
+        if (fc->prot_on) {
+            scene_v4 dp_w = v4_ld_n(s->d_prot + k, n);
+            if (s->mask_conf < 1.0f) dp_w = v4_mul(dp_w, v4_s(s->mask_conf));
+            w_prot = v4_sub(one, dp_w);
+        }
         const scene_v4 wg = v4_mul(v4_mul(v4_mul(v4_mul(v4_s(cfg->wide_pair_alpha), v4_gather_n(wide, s->group + k, n)), hp), coldt), w_prot);
         const scene_v4 gr = v4_conserving(wg);
         const scene_v4 remLr = v4_sub(Lr, subLr), remLi = v4_sub(Li, subLi);
@@ -664,23 +745,65 @@ static inline void output_quad(struct scene_state *s, const struct frame_scratch
     }
     v4_st2_n((float *)(s->subL + k), subLr, subLi, n);
     v4_st2_n((float *)(s->subR + k), subRr, subRi, n);
-    v4_st2_n((float *)(s->rearL + k), rearLr, rearLi, n);
-    v4_st2_n((float *)(s->rearR + k), rearRr, rearRi, n);
     if (s->height_gain > 0.0f) {
-        const scene_v4 h_prot = fc->prot_on ? v4_sub(one, v4_ld_n(s->d_prot + k, n)) : omD;
-        scene_v4 phHLr, phHLi, phHRr, phHRi, ht_hp_v, ht_air_v, h_scl, hr1, hi1, hr2, hi2;
+        const scene_v4 pl4 = v4_ld_n(s->PL + k, n), pr4 = v4_ld_n(s->PR + k, n);
+        const scene_v4 fpl4 = v4_ld_n(s->fPL + k, n), fpr4 = v4_ld_n(s->fPR + k, n);
+        const scene_v4 inv_p = v4_div(one, v4_add(v4_add(pl4, pr4), v4_s(1e-12f)));
+        const scene_v4 q4 = v4_s(s->ht_warm_q);
+        const scene_v4 taper_amt = v4_add(v4_s(0.04f), v4_mul(v4_s(0.11f), q4));
+        scene_v4 cr4, ci4, psi, dp4, h_prot_amb, h_prot_air, onset_supp, diff_w, anti_w, h_gate_amb, h_gate_air;
+        scene_v4 ev4, side_r, side_i, srcLr, srcLi, srcRr, srcRi;
+        scene_v4 phHLr, phHLi, phHRr, phHRi, ht_b, ht_air_v, h_scl, hr1, hi1, hr2, hi2;
+        v4_ld2_n((const float *)(s->C + k), n, &cr4, &ci4);
+        psi = v4_mul(v4_mul(v4_s(2.0f), cr4), inv_p);
+        dp4 = fc->prot_on ? v4_ld_n(s->d_prot + k, n) : zero;
+        if (s->mask_conf < 1.0f) dp4 = v4_mul(dp4, v4_s(s->mask_conf));
+        /* Gentle semantic protection (0.35) on orthogonal ambience & wide side, strong protection (0.90)
+         * on raw L/R upper air. Explicit centred-vocal gate reads current-hop e_voc whenever vocal
+         * semantics are available, independent of centre_on. */
+        h_prot_amb = v4_sub(one, v4_mul(v4_s(0.35f), dp4));
+        h_prot_air = v4_sub(one, v4_mul(v4_s(0.90f), dp4));
+        ev4 = s->have_voc
+            ? v4_ld_n((s->height_use_trunk_voc ? s->e_voc_gate : s->e_voc) + k, n)
+            : zero;
+        if (s->have_voc && s->mask_conf < 1.0f) ev4 = v4_mul(ev4, v4_s(s->mask_conf));
+        if (s->have_voc) {
+            const scene_v4 voc_c = v4_mul(ev4, commit_smoothstep(psi, 0.50f, 2.5f));
+            const scene_v4 voc_keep = v4_sub(one, v4_mul(v4_s(0.85f), voc_c));
+            h_prot_amb = v4_mul(h_prot_amb, voc_keep);
+            h_prot_air = v4_mul(h_prot_air, voc_keep);
+        }
+        /* Per-bin transient suppression against 43 ms power (recovers fast enough for reverb tails
+         * right after a drum hit while suppressing dry attacks in TFL/TFR). */
+        onset_supp = v4_min(one, v4_sqrt(v4_div(v4_add(v4_add(pl4, pr4), v4_s(1e-12f)),
+                                                v4_add(v4_add(fpl4, fpr4), v4_s(1e-12f)))));
+        diff_w = v4_sub(one, W);
+        /* Both layers use slow/fast power. Wide side gets one more onset factor. */
+        anti_w = v4_mul(commit_smoothstep(v4_neg(psi), -0.25f, 1.6666667f), onset_supp);
+        h_gate_amb = v4_mul(h_prot_amb, v4_mul(onset_supp, onset_supp));
+        h_gate_air = v4_mul(h_prot_air, v4_mul(onset_supp, onset_supp));
+        side_r = v4_mul(v4_mul(half, v4_sub(Lr, Rr)), v4_mul(v4_s(0.70f), anti_w));
+        side_i = v4_mul(v4_mul(half, v4_sub(Li, Ri)), v4_mul(v4_s(0.70f), anti_w));
+        ht_b = v4_mul(v4_ld_n(s->ht_hp_base + k, n),
+                      v4_sub(one, v4_mul(taper_amt, v4_ld_n(s->ht_hf_taper + k, n))));
+        ht_air_v = v4_mul(v4_ld_n(s->ht_air + k, n),
+                          v4_mul(diff_w, h_gate_air));
+        srcLr = v4_add(v4_mul(v4_add(ambLr, side_r), h_gate_amb), v4_mul(Lr, ht_air_v));
+        srcLi = v4_add(v4_mul(v4_add(ambLi, side_i), h_gate_amb), v4_mul(Li, ht_air_v));
+        srcRr = v4_add(v4_mul(v4_sub(ambRr, side_r), h_gate_amb), v4_mul(Rr, ht_air_v));
+        srcRi = v4_add(v4_mul(v4_sub(ambRi, side_i), h_gate_amb), v4_mul(Ri, ht_air_v));
         v4_ld2_n((const float *)(s->phHL + k), n, &phHLr, &phHLi);
         v4_ld2_n((const float *)(s->phHR + k), n, &phHRr, &phHRi);
-        ht_hp_v  = v4_ld_n(s->ht_hp + k, n);
-        ht_air_v = v4_mul(v4_ld_n(s->ht_air + k, n), h_prot);
-        h_scl    = v4_mul(v4_s(s->height_gain * fc->m), ht_hp_v);
-        v4_cmul(v4_add(ambLr, v4_mul(Lr, ht_air_v)),
-                v4_add(ambLi, v4_mul(Li, ht_air_v)), phHLr, phHLi, &hr1, &hi1);
-        v4_cmul(v4_add(ambRr, v4_mul(Rr, ht_air_v)),
-                v4_add(ambRi, v4_mul(Ri, ht_air_v)), phHRr, phHRi, &hr2, &hi2);
+        /* Height follows startup ramp (fc->m_raw), decoupled from bed rear-trim tx_scale,
+         * and applies the complex-coherence delayed-double guard (ht_copy_keep). */
+        h_scl = v4_mul(v4_s(s->height_gain * fc->m_raw * s->ht_copy_keep), ht_b);
+        v4_cmul(srcLr, srcLi, phHLr, phHLi, &hr1, &hi1);
+        v4_cmul(srcRr, srcRi, phHRr, phHRi, &hr2, &hi2);
         v4_st2_n((float *)(s->htL + k), v4_mul(hr1, h_scl), v4_mul(hi1, h_scl), n);
         v4_st2_n((float *)(s->htR + k), v4_mul(hr2, h_scl), v4_mul(hi2, h_scl), n);
     }
+    v4_st2_n((float *)(s->rearL + k), rearLr, rearLi, n);
+    v4_st2_n((float *)(s->rearR + k), rearRr, rearRi, n);
 }
 
 /* Front anchor: a sparse mix of only off-centre and wide parts (no vocal, bass or drums the mask
@@ -753,26 +876,31 @@ static void front_anchor(struct scene_state *s, const scene_cpx *XL, const scene
  * and off, like the trim's. */
 static void centre_vocal(struct scene_state *s, const scene_cpx *XL, const scene_cpx *XR)
 {
-    float voc_num = 0.0f, voc_den = 0.0f, oth_num = 0.0f, own_num = 0.0f;
+    float voc_num = 0.0f, voc_den = 0.0f, oth_num = 0.0f, own_num = 0.0f, confirm_num = 0.0f;
+    const float conf = s->mask_conf;
+    const float *tx_row = s->have_voc_split ? s->voc_split_row : s->voc_row;
+    const int probe_ready = s->have_voc_split && s->centre_clean_matrix &&
+                            s->probe_hops_left > 0 && conf >= 1.0f;
+    const int split_c_mode = s->have_voc_split && s->centre_clean_matrix;
+    const float split_band_gate = split_c_mode ? scene_smoothstep(s->e_split_band, 0.008f, 0.030f) : 1.0f;
     int k;
+
+    if (s->probe_hops_left > 0) s->probe_hops_left--;
     for (k = 0; k < s->F; k++) {
-        float v = s->voc_row[s->mbin[k]], ev = s->e_voc[k], psi, w, g, mr, mi;
+        float v = tx_row[s->mbin[k]], ev = s->e_voc[k], psi, w, g, mr, mi;
+        const float gate_eff = s->gate_g;
         v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
-        ev += (v > ev ? s->a_vatt : s->a_drel) * (v - ev);
-        s->e_voc[k] = ev;
-        /* Changing the transfer attack must not change a section decision or
-         * the semantic confidence used by the rear floor. Keep their configured
-         * posterior (default 30/300 ms) independently; at the
-         * default attack both states follow the same arithmetic exactly. */
-        {
-            float eg = s->e_voc_gate[k];
-            eg += (v > eg ? s->a_datt : s->a_drel) * (v - eg);
-            s->e_voc_gate[k] = eg;
+        if (split_c_mode) {
+            const float evc = s->e_voc_c[k];
+            ev = evc * scene_smoothstep(evc, 0.018f, 0.075f) * split_band_gate;
         }
+        /* e_voc and e_voc_gate were already updated once before output_quad() so height synthesis
+         * sees the current hop without 5.33 ms lag and independent of centre_on. */
         if (s->freqs[k] >= 220.0f && s->freqs[k] <= 6000.0f) {
             const float p = s->PL[k] + s->PR[k];
             voc_num += s->e_voc_gate[k] * p;
             voc_den += p;
+            confirm_num += v * p;
             oth_num += s->oth_row[s->mbin[k]] * p;
             own_num += s->own_row[s->mbin[k]] * p;
         }
@@ -780,9 +908,8 @@ static void centre_vocal(struct scene_state *s, const scene_cpx *XL, const scene
         const float low_taper = scene_smoothstep(s->freqs[k], 150.0f, 250.0f);
         const float high_taper = (1.0f - scene_smoothstep(s->freqs[k], SCENE_CENTRE_TOP_LO, SCENE_CENTRE_TOP_HI));
         w = s->centre_frac * ev * scene_smoothstep(psi, 0.6f, 0.9f) * low_taper * high_taper;
-        /* the centre trim (stereo_upmix.c) and the section gate: gate_g stays exactly 1.0 while the
-         * gate is inert/open, so an open gate is the same multiply as before it existed */
-        w *= s->centre_scale * s->gate_g;
+        /* the centre trim (stereo_upmix.c) and the section gate: gate_eff stays 1.0 while open */
+        w *= s->centre_scale * gate_eff * conf;
         const float mid_fast=s->fPL[k]+s->fPR[k]+2.0f*s->fC[k].re;
         const float mid_slow=s->dPL[k]+s->dPR[k]+2.0f*s->dC[k].re;
         const float rise=(mid_fast>mid_slow && mid_fast>1e-12f)
@@ -790,7 +917,7 @@ static void centre_vocal(struct scene_state *s, const scene_cpx *XL, const scene
         const float grab_weight=(v>ev?v:ev)*rise;
 
         {
-            const float preserve = grab_weight * (1.0f-s->gate_g) * low_taper * high_taper;
+            const float preserve = grab_weight * (1.0f - gate_eff) * conf * low_taper * high_taper;
             const float mid_re = preserve*0.5f*(s->subL[k].re+s->subR[k].re);
             const float mid_im = preserve*0.5f*(s->subL[k].im+s->subR[k].im);
             s->subL[k].re-=mid_re; s->subR[k].re-=mid_re;
@@ -818,7 +945,10 @@ static void centre_vocal(struct scene_state *s, const scene_cpx *XL, const scene
         }
     }
     s->voc_band = voc_den > 1e-12f ? voc_num / voc_den : 0.0f;
-    if (s->gate_on && s->have_voc) {
+    /* Strict closed-only 57-hop (304 ms) dwell: accumulate only while the gate is closed and enabled,
+     * never carrying pre-closure dwell across a closing edge. */
+    if (s->gate_on && s->have_voc && conf >= 0.5f &&
+        (!s->centre_clean_matrix || voc_den > 1e-12f)) {
         const float den = voc_den > 1e-12f ? voc_den : 1.0f;
         const float dif = (voc_num - oth_num) / den, sum = own_num / den;
         const float step = (float)s->gate_state - s->gate_g;
@@ -830,15 +960,30 @@ static void centre_vocal(struct scene_state *s, const scene_cpx *XL, const scene
             s->e_sum += s->a_gate * (sum - s->e_sum);
         }
         if (s->gate_state) {
+            s->probe_hold = 0;
             if (s->e_dif < SCENE_GATE_SHUT_DIF && s->e_sum > SCENE_GATE_SHUT_SUM) {
-                if (++s->gate_cnt >= s->gate_enter) { s->gate_state = 0; s->gate_cnt = 0; }
+                if (++s->gate_cnt >= s->gate_enter) { s->gate_state = 0; s->gate_cnt = 0; s->probe_hold = 0; }
             } else s->gate_cnt = 0;
         } else {
+            if (probe_ready && voc_den > 1e-12f && confirm_num >= 0.5f * voc_den) {
+                if (s->probe_hold < 57) s->probe_hold++;
+            } else {
+                s->probe_hold = 0;
+            }
             if (s->e_dif > SCENE_GATE_LEAVE_DIF) {
-                if (++s->gate_cnt >= s->gate_leave) { s->gate_state = 1; s->gate_cnt = 0; }
+                if (++s->gate_cnt >= s->gate_leave) {
+                    s->gate_state = 1; s->gate_cnt = 0; s->probe_hold = 0; s->gate_open_slow++;
+                } else if (s->early_gate_on && s->have_voc_split && s->centre_clean_matrix &&
+                           s->probe_hold >= 57 &&
+                           s->e_dif > -SCENE_GATE_SHUT_DIF &&
+                           s->e_sum < SCENE_GATE_SHUT_SUM) {
+                    s->gate_state = 1; s->gate_cnt = 0; s->probe_hold = 0; s->gate_open_fast++;
+                }
             } else s->gate_cnt = 0;
         }
         s->gate_g += step > s->gate_slew ? s->gate_slew : (step < -s->gate_slew ? -s->gate_slew : step);
+    } else {
+        s->probe_hold = 0;
     }
 }
 
@@ -883,6 +1028,7 @@ void scene_engine_frame(struct scene_state *s, const scene_cpx *XL, const scene_
     fc.prot_on = s->have_mask && cfg->duck_from_mask;
     fc.gamma_on = cfg->inst_gamma != 1.0f || cfg->inst_gamma_lo > 0.0f;   /* some gamma_vec[k] != 1 */
     m = t + 1 >= SCENE_RAMP_HOPS ? 1.0f : (float)(t + 1) / (float)SCENE_RAMP_HOPS;   /* min(1, (t+1)/ramp_hops) */
+    fc.m_raw = m;
     fc.m = m * s->tx_scale;                                     /* the ambient layer comes down with the transfers */
     for (k = 0; k < F; k++)                                     /* times the band's anchor: 1 unless it holds the transfers back */
         s->cold_bin[k] = m * s->anchor[s->anc_band[k]] * s->tx_scale;
@@ -901,6 +1047,9 @@ void scene_engine_frame(struct scene_state *s, const scene_cpx *XL, const scene_
          * (like the centre trim in stereo_upmix.c, which the track change also ends) */
         s->gate_g = 1.0f; s->gate_state = 1; s->gate_cnt = 0; s->e_dif = 0.0f; s->e_sum = 0.0f;
         s->gate_seeded = 0;
+        s->probe_hold = 0;
+        s->probe_hops_left = 0;
+        s->ht_warm_power = 0.0f; s->ht_warm_q = 0.0f; s->ht_copy_keep = 1.0f;
         s->pending_reset = 0;
     }
 
@@ -1013,12 +1162,108 @@ void scene_engine_frame(struct scene_state *s, const scene_cpx *XL, const scene_
         }
     }
 
+    /* Update vocal posteriors once per frame before output_quad() so clear_512 height synthesis
+     * reads the current hop regardless of centre_on (zero 5.33 ms lag). Height keeps e_voc (30/300 ms);
+     * clear_512 split centre_vocal uses a dedicated C-only asymmetric smoother (e_voc_c + e_split_band). */
+    s->centre_on = s->have_voc && s->centre_frac > 0.0f;
+    if (s->have_voc && s->mask_conf > 0.0f) {
+        const float *tx_row = s->have_voc_split ? s->voc_split_row : s->voc_row;
+        const int split_c_mode = s->have_voc_split && s->centre_clean_matrix;
+        float sb_num = 0.0f, sb_den = 0.0f;
+        for (k = 0; k < F; k++) {
+            const int mb = s->mbin[k];
+            float vg = s->voc_row[mb];
+            float vt = tx_row[mb];
+            float ev = s->e_voc[k], eg = s->e_voc_gate[k];
+            vg = vg > 0.0f ? (vg < 1.0f ? vg : 1.0f) : 0.0f;
+            vt = vt > 0.0f ? (vt < 1.0f ? vt : 1.0f) : 0.0f;
+            ev += (vt > ev ? s->a_vatt : s->a_drel) * (vt - ev);
+            eg += (vg > eg ? s->a_datt : s->a_drel) * (vg - eg);
+            s->e_voc[k] = ev;
+            s->e_voc_gate[k] = eg;
+            if (split_c_mode) {
+                float evc = s->e_voc_c[k];
+                if (vt > evc) {
+                    const float p = s->PL[k] + s->PR[k];
+                    const float psi = 2.0f * s->C[k].re / (p + 1e-12f);
+                    const float mid_fast = s->fPL[k] + s->fPR[k] + 2.0f * s->fC[k].re;
+                    const float mid_slow = s->dPL[k] + s->dPR[k] + 2.0f * s->dC[k].re;
+                    const float rise = (mid_fast > mid_slow && mid_fast > 1e-12f)
+                        ? 1.0f - (mid_slow > 0.0f ? mid_slow : 0.0f) / mid_fast : 0.0f;
+                    /* Slow 15 ms attack on weak residuals (<0.08) to reject brief guitar blips,
+                     * snapping to 3 ms (0.83) on verified coherent vocal evidence (>=0.20) and
+                     * 1-hop (0.95) on rising coherent Mid syllables. */
+                    const float pos_v = scene_smoothstep(vt, 0.08f, 0.22f) * scene_smoothstep(psi, 0.50f, 0.80f);
+                    const float boost = rise * pos_v;
+                    const float a_catt = 0.299150f + (0.830987f - 0.299150f) * pos_v + (0.95f - 0.830987f) * boost;
+                    evc += a_catt * (vt - evc);
+                } else {
+                    /* Dual-rate C release: 35 ms when split evidence collapses, 85 ms during legato vocal sustain */
+                    const float sust = scene_smoothstep(vt, 0.05f, 0.20f);
+                    const float a_crel = 0.141339f + (0.060817f - 0.141339f) * sust;
+                    evc += a_crel * (vt - evc);
+                }
+                s->e_voc_c[k] = evc;
+                if (s->freqs[k] >= 220.0f && s->freqs[k] <= 6000.0f) {
+                    const float p = s->PL[k] + s->PR[k];
+                    sb_num += vt * p;
+                    sb_den += p;
+                }
+            }
+        }
+        if (split_c_mode) {
+            const float sb = sb_den > 1e-12f ? sb_num / sb_den : 0.0f;
+            const float a_sb = sb > s->e_split_band
+                ? (0.358820f + (0.88f - 0.358820f) * scene_smoothstep(sb, 0.03f, 0.12f))
+                : (0.141339f + (0.060817f - 0.141339f) * scene_smoothstep(sb, 0.05f, 0.15f));
+            s->e_split_band += a_sb * (sb - s->e_split_band);
+        } else {
+            /* Genuinely plain frame (no split row): drop dormant split history so later
+             * re-entry cannot inherit stale pre-plain vocal evidence. */
+            memset(s->e_voc_c, 0, sizeof s->e_voc_c);
+            s->e_split_band = 0.0f;
+        }
+    } else if (s->have_voc && s->have_voc_split && s->centre_clean_matrix) {
+        /* Worker cooldown / zero-confidence gap: decay C-only split history toward 0
+         * (35 ms collapse rate) so post-cooldown recovery cannot revive stale pre-gap vocals. */
+        for (k = 0; k < F; k++) s->e_voc_c[k] *= (1.0f - 0.141339f);
+        s->e_split_band *= (1.0f - 0.141339f);
+    }
+    if (s->height_gain > 0.0f) {
+        const float inv_n2 = 1.0f / ((float)SCENE_NFFT * (float)SCENE_NFFT);
+        float p_side = 0.0f, z_mid = 1e-12f, c_abs = 0.0f, c_im = 0.0f;
+        for (k = 0; k < F; k++) {
+            const float f = s->freqs[k];
+            if (f >= 500.0f && f < 9000.0f) {
+                const float dr = XL[k].re - XR[k].re;
+                const float di = XL[k].im - XR[k].im;
+                p_side += (dr * dr + di * di) * inv_n2;
+                if (f < 2500.0f) {
+                    const float cr = s->C[k].re, ci = s->C[k].im;
+                    z_mid += s->PL[k] + s->PR[k];
+                    c_abs += sqrtf(cr * cr + ci * ci);
+                    c_im  += fabsf(ci);
+                }
+            }
+        }
+        {
+            const float a_wp = p_side > s->ht_warm_power ? 0.05193606f : 0.01762069f;
+            s->ht_warm_power += a_wp * (p_side - s->ht_warm_power);
+            s->ht_warm_q = 1.0f - scene_smoothstep(s->ht_warm_power, 0.0015f, 0.0045f);
+        }
+        {
+            const float c_coh = 2.0f * c_abs / z_mid;
+            const float j_im  = 2.0f * c_im  / z_mid;
+            s->ht_copy_keep = 1.0f - 0.82f * scene_smoothstep(c_coh, 0.92f, 0.985f) *
+                                             scene_smoothstep(j_im,  0.18f, 0.42f);
+        }
+    }
+
     for (k = 0; k + 4 <= F; k += 4) output_quad(s, &sc, &fc, XL, XR, wide, k, 4);
     if (k < F) output_quad(s, &sc, &fc, XL, XR, wide, k, F - k);
     if (cfg->front_keep_db > 0.0f) front_anchor(s, XL, XR);
-    s->centre_on = s->have_voc && s->centre_frac > 0.0f;
     if (s->centre_on) centre_vocal(s, XL, XR);
-    else s->voc_band = 0.0f;
+    else { s->voc_band = 0.0f; s->probe_hold = 0; s->probe_hops_left = 0; }
     if (cfg->bleed_cancel > 0.0f && s->blen == 0) {
         for (k = 0; k + 4 <= F; k += 4) bleed_cancel_quad(s, XL, XR, k, 4);
         if (k < F) bleed_cancel_quad(s, XL, XR, k, F - k);
@@ -1150,6 +1395,19 @@ static float delay1(float *line, int *pos, int len, float v)
     return o;
 }
 
+static float allpass1(float *buf, int *pos, int len, float g, float x)
+{
+    const float d = buf[*pos];
+    float w = x + g * d;
+    const float y = d - g * w;
+    if (w > -1.0e-20f && w < 1.0e-20f) w = 0.0f;
+    if (w > 4.0f) w = 4.0f;
+    else if (w < -4.0f) w = -4.0f;
+    buf[*pos] = w;
+    *pos = *pos + 1 == len ? 0 : *pos + 1;
+    return y;
+}
+
 static void ola_height_frame(struct scene_state *s, int base, const float *hl, const float *hr)
 {
     const int N = SCENE_NFFT, M = SCENE_RING - 1;
@@ -1221,8 +1479,25 @@ static size_t push_chunk(struct scene_state *s, const float *in, int frames, flo
                 float rl = s->ola[idx][2] / 2.0f, rr = s->ola[idx][3] / 2.0f, c = s->ola_c[idx] / 2.0f;
                 float hl = 0.0f, hr = 0.0f;
                 if (out_channels == 8u) {
-                    hl = delay1(s->hdline_l, &s->hdpos_l, SCENE_HEIGHT_DELAY_L, s->ola_h[idx][0] * 0.5f);
-                    hr = delay1(s->hdline_r, &s->hdpos_r, SCENE_HEIGHT_DELAY_R, s->ola_h[idx][1] * 0.5f);
+                    if (s->height_gain > 0.0f) {
+                        s->height_was_on = 1;
+                        hl = delay1(s->hdline_l, &s->hdpos_l, SCENE_HEIGHT_DELAY_L, s->ola_h[idx][0] * 0.5f);
+                        hl = allpass1(s->hap1_l, &s->happos_l1, SCENE_HEIGHT_AP1_L,  0.58f, hl);
+                        hl = allpass1(s->hap2_l, &s->happos_l2, SCENE_HEIGHT_AP2_L, -0.52f, hl);
+                        hr = delay1(s->hdline_r, &s->hdpos_r, SCENE_HEIGHT_DELAY_R, s->ola_h[idx][1] * 0.5f);
+                        hr = allpass1(s->hap1_r, &s->happos_r1, SCENE_HEIGHT_AP1_R, -0.58f, hr);
+                        hr = allpass1(s->hap2_r, &s->happos_r2, SCENE_HEIGHT_AP2_R,  0.52f, hr);
+                    } else if (s->height_was_on) {
+                        memset(s->hdline_l, 0, sizeof s->hdline_l);
+                        memset(s->hdline_r, 0, sizeof s->hdline_r);
+                        memset(s->hap1_l, 0, sizeof s->hap1_l);
+                        memset(s->hap2_l, 0, sizeof s->hap2_l);
+                        memset(s->hap1_r, 0, sizeof s->hap1_r);
+                        memset(s->hap2_r, 0, sizeof s->hap2_r);
+                        memset(s->ola_h, 0, sizeof s->ola_h);
+                        s->hdpos_l = s->hdpos_r = s->happos_l1 = s->happos_l2 = s->happos_r1 = s->happos_r2 = 0;
+                        s->height_was_on = 0;
+                    }
                 }
                 if (s->delay_rear)       delay2(s->dline, &s->dpos, s->dlen, &rl, &rr);
                 else if (s->delay_front) delay2(s->dline, &s->dpos, s->dlen, &fl, &fr);
@@ -1242,7 +1517,8 @@ static size_t push_chunk(struct scene_state *s, const float *in, int frames, flo
             if (out_channels == 8u) s->ola_h[idx][0] = s->ola_h[idx][1] = 0.0f;
         }
         s->in_count -= H;
-        s->next_frame = t + 1;
+        if (t < SCENE_RAMP_HOPS + 16)
+            s->next_frame = t + 1;
     }
     return n_out;
 }

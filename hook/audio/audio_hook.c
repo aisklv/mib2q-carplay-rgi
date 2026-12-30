@@ -17,6 +17,9 @@
  * Copyright (c) 2026 LuKa (@LuKa_dev)
  */
 #include "audio_hook.h"
+#ifdef CARPLAY_CABIN_LAB
+#include "../../tools/cabin-lab/pcm.h"
+#endif
 #include "apac_codec_loader.h"
 #include "apap_crypto.h"
 #include "buffered_wireless.h"
@@ -29,14 +32,14 @@
 #include "soundcheck.h"
 #include "spatial_downmix.h"
 #include "stereo_upmix.h"
+#include "native_height.h"
 #include "media_route.h"
 #include "rt_upmix_guard.h"
 #include "media_transport.h"
 #include "../framework/logging.h"
 #include "../framework/state_trace.h"
-#if HOOK_WIRELESS
 #include "../framework/http210_seams.h"
-#endif
+#include "../media/media_nav_hook.h"
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -67,6 +70,40 @@ volatile int spa_upmix_level = SPA_UPMIX_LEVEL_INTENSE;
 volatile int spa_spatial_enable = 1;
 volatile int spa_height_20 = 1;
 volatile int spa_height_51 = 0;
+volatile int spa_height_bm_512 = -1;     /* -1 = env/default, 0 = off, 1 = on */
+volatile int spa_centre_mgmt_51 = 1;
+volatile int spa_centre_mgmt_512 = 1;
+volatile int spa_trim_c_20 = 0;
+volatile int spa_trim_r_20 = 0;
+volatile int spa_trim_c_51 = 0;
+volatile int spa_trim_r_51 = 0;
+volatile int spa_trim_c_512 = 0;
+volatile int spa_trim_r_512 = 0;
+
+/* 20 ms linear slew at 48 kHz for click-free live trim and HBM toggles. */
+#define SPA_TRIM_RAMP_FRAMES    960.0f
+#define SPA_TRIM_STEP_PER_FRAME (1.0f / SPA_TRIM_RAMP_FRAMES)
+
+static inline float spa_trim_db_to_gain(int db)
+{
+    static const float kLut[13] = {
+        0.50118723f, 0.56234133f, 0.63095734f, 0.70794578f,
+        0.79432823f, 0.89125094f, 1.00000000f, 1.12201845f,
+        1.25892541f, 1.41253754f, 1.58489319f, 1.77827941f,
+        1.99526231f
+    };
+    if (db < -6) db = -6;
+    if (db > 6) db = 6;
+    return kLut[db + 6];
+}
+
+static inline int32_t spa_scale_s32_sat(int32_t s, float g)
+{
+    double v = (double)s * (double)g;
+    if (v >= 2147483647.0) return INT32_MAX;
+    if (v <= -2147483648.0) return INT32_MIN;
+    return (int32_t)v;
+}
 
 static pthread_mutex_t g_spa_fmt_lock = PTHREAD_MUTEX_INITIALIZER;
 static void (*g_spa_fmt_cb)(uint8_t fmt) = NULL;
@@ -196,6 +233,7 @@ typedef struct {
     int realtimeUpmix;
     uint32_t stereoLfeGainQ15;     /* calibrated 11585 Q15 */
     uint32_t voiceGainQ13;         /* ann3/ann4 boost in Q13 (+5.0 dB = 14568) */
+    uint32_t micGainQ13;           /* mic2_dio optional gain in Q13 (default 8192 = 0 dB) */
     spa_soundcheck_config_t soundCheck;
 } spa_audio_config_t;
 
@@ -220,6 +258,32 @@ static int spa_parse_bool(const char *name, int *present)
     return 0;
 }
 
+static uint32_t spa_parse_mic_gain_q13(void)
+{
+    const char *v = getenv(SPA_AUDIO_MIC_GAIN_DB_ENV);
+    char *end = 0;
+    double db;
+    uint32_t q13;
+
+    if (!v || !v[0]) return SPA_VOICE_GAIN_Q13_UNITY;
+    db = strtod(v, &end);
+    if (end == v || *end != '\0' || !isfinite(db)) {
+        LOG_WARN(LOG_MODULE,
+                 "audio config: invalid %s='%s'; keeping 0 dB mic bypass",
+                 SPA_AUDIO_MIC_GAIN_DB_ENV, v);
+        return SPA_VOICE_GAIN_Q13_UNITY;
+    }
+    if (db < -6.0) db = -6.0;
+    if (db > 12.0) db = 12.0;
+    if (db > -0.05 && db < 0.05) return SPA_VOICE_GAIN_Q13_UNITY;
+    q13 = (uint32_t)floorf(8192.0f * expf((float)(db * 0.11512925464970229)) + 0.5f);
+    if (!q13) q13 = SPA_VOICE_GAIN_Q13_UNITY;
+    LOG_WARN(LOG_MODULE,
+             "audio config: %s=%.1f dB (micGainQ13=%u, soft-knee above -2.5 dBFS)",
+             SPA_AUDIO_MIC_GAIN_DB_ENV, db, (unsigned)q13);
+    return q13;
+}
+
 static void spa_audio_config_init_once(void)
 {
     const char *modeValue;
@@ -240,6 +304,7 @@ static void spa_audio_config_init_once(void)
     spa_audio_config_value.atmosMode = SPA_ATMOS_DOWNMIX;
     spa_audio_config_value.externalAmp = externalAmp;
     spa_audio_config_value.voiceGainQ13 = SPA_VOICE_GAIN_Q13_UNITY;
+    spa_audio_config_value.micGainQ13 = spa_parse_mic_gain_q13();
     spa_soundcheck_default_config(&spa_audio_config_value.soundCheck);
     if (!externalAmp) {
         /* Keep format/rate improvements, but do not alter internal-amp PCM.
@@ -260,7 +325,7 @@ static void spa_audio_config_init_once(void)
     }
     /* Stereo upmix (buffered type 103 and realtime type 100) is always armed on
      * the SCENE renderer; the user-facing MMI "CarPlay UpMix" menu controls
-     * OFF bypass vs active upmix levels (SPA_SETTINGS_FILE / CMD_UPMIX). */
+     * OFF bypass vs active upmix levels (CMD_UPMIX / CMD_AUDIO_CFG). */
     spa_audio_config_value.stereoUpmixBackend = SPA_STEREO_UPMIX_SCENE;
     spa_audio_config_value.stereoLfeAssist = 1;
     spa_audio_config_value.realtimeUpmix = 1;
@@ -429,10 +494,8 @@ typedef uint32_t (*fn_fmt_to_asbd_t)(uint64_t /*fmt*/, uint32_t * /*asbd*/, uint
 
 HOOK_EXPORT uint32_t AirPlayAudioFormatToASBD(uint64_t fmt, uint32_t *asbd, uint32_t *bits_out)
 {
-#if HOOK_WIRELESS
     extern int cp_wireless_audio_asbd(uint64_t,uint32_t *,uint32_t *);
     if (cp_wireless_audio_asbd(fmt,asbd,bits_out)) return 0;
-#endif
     /* PROBE (always): the phone's NEGOTIATED format arrives here during SETUP/_UpdateStreams. This is
      * the decisive line — it says exactly what iOS chose. A bit50/53 here = Dolby Atmos bitstream (we
      * must decode, not PCM). A bit44/etc = multichannel PCM (our path works). NOTE: if the phone picks
@@ -470,29 +533,32 @@ HOOK_EXPORT uint32_t AirPlayAudioFormatToASBD(uint64_t fmt, uint32_t *asbd, uint
 /* ================= type-103 buffered-media negotiation probe (see audio_hook.h) ==================
  * CFLite is linked INTO libairplay.so and every symbol below is GLOBAL there, so plain dlsym works.
  * ARITIES VERIFIED AGAINST THE DISASSEMBLY — this stack's CFLite is not stock CoreFoundation:
- *   CFStringGetCString(str, buf, size)          3 args — NO encoding parameter (stock CF has 4)
- *   CFArrayAppendCString(arr, cstr, len)        3 args, len == -1 means strlen
- *   CFDictionarySetCString(dict, key, cstr,len) 4 args, len == -1 means strlen
+ *   CFStringGetCString(str, buf, size, enc)     4 args (CFLite CFCompat.c ignores enc)
+ *   CFArrayAppendCString(arr, cstr, len)        3 args, len == SIZE_MAX (-1) means strlen
+ *   CFDictionarySetCString(dict, key, cstr,len) 4 args, len == SIZE_MAX (-1) means strlen
  *   CFDictionarySetInt64(dict, key, int64)      3 C args (rides two ARM regs)
  *   CFNumberCreateInt64(int64)                  1 arg  — NOT (alloc, type, ptr)
  * Getting an arity wrong here puts register garbage into CFLite; see the CFLite ABI trap note. */
 #define SPA_CFENC_UTF8  134217984u   /* kCFStringEncodingUTF8, the literal libairplay itself passes */
 
 typedef void *(*cf_str_t)(void *, const char *, unsigned);
-typedef int   (*cf_equal_t)(const void *, const void *);
-typedef void *(*cf_dictm_t)(void *, long, const void *, const void *);
-typedef void *(*cf_arrm_t)(void *, long, const void *);
+typedef uint8_t (*cf_equal_t)(const void *, const void *);
+typedef void *(*cf_dictm_t)(void *, int, const void *, const void *);
+typedef void *(*cf_arrm_t)(void *, int, const void *);
 typedef void  (*cf_arrapp_t)(void *, const void *);
-typedef int   (*cf_arrappc_t)(void *, const char *, int);
-typedef long  (*cf_arrcount_t)(const void *);
-typedef void *(*cf_arridx_t)(const void *, long);
+typedef int   (*cf_arrappc_t)(void *, const char *, size_t);
+typedef int   (*cf_arrcount_t)(const void *);
+typedef void *(*cf_arridx_t)(const void *, int);
 typedef void  (*cf_dictset_t)(void *, const void *, const void *);
-typedef void  (*cf_dictseti_t)(void *, const void *, int64_t);
+typedef int   (*cf_dictseti_t)(void *, const void *, int64_t);
 typedef int   (*cf_dictsetd_t)(void *, const void *, double);
-typedef int   (*cf_dictsetc_t)(void *, const void *, const char *, int);
+typedef int   (*cf_dictsetc_t)(void *, const void *, const char *, size_t);
 typedef void *(*cf_dictget_t)(const void *, const void *);
 typedef int64_t (*cf_dictgeti_t)(const void *, const void *, int32_t *);
-typedef int   (*cf_strgetc_t)(const void *, char *, size_t);
+typedef double (*cf_dictgetd_t)(const void *, const void *, int32_t *);
+typedef unsigned long (*cf_typeof_t)(const void *);
+typedef unsigned long (*cf_numtype_t)(void);
+typedef uint8_t (*cf_strgetc_t)(const void *, char *, int, uint32_t);
 typedef int   (*cf_plwrite_t)(const void *, const char *, FILE *);
 typedef const void *(*cf_retain_t)(const void *);
 typedef void  (*cf_rel_t)(const void *);
@@ -511,6 +577,9 @@ static cf_dictsetd_t cfa_dictsetd;
 static cf_dictsetc_t cfa_dictsetc;
 static cf_dictget_t  cfa_dictget;
 static cf_dictgeti_t cfa_dictgeti;
+static cf_dictgetd_t cfa_dictgetd;
+static cf_typeof_t   cfa_typeof;
+static cf_numtype_t  cfa_numtype;
 static cf_strgetc_t  cfa_strgetc;
 static cf_plwrite_t  cfa_plwrite;
 static cf_retain_t   cfa_retain;
@@ -594,6 +663,9 @@ static int spa_cf_resolve(void)
         cfa_dictsetc = (cf_dictsetc_t) dlsym(RTLD_DEFAULT, "CFDictionarySetCString");
         cfa_dictget  = (cf_dictget_t)  dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
         cfa_dictgeti = (cf_dictgeti_t) dlsym(RTLD_DEFAULT, "CFDictionaryGetInt64");
+        cfa_dictgetd = (cf_dictgetd_t) dlsym(RTLD_DEFAULT, "CFDictionaryGetDouble");
+        cfa_typeof   = (cf_typeof_t)   dlsym(RTLD_DEFAULT, "CFGetTypeID");
+        cfa_numtype  = (cf_numtype_t)  dlsym(RTLD_DEFAULT, "CFNumberGetTypeID");
         cfa_strgetc  = (cf_strgetc_t)  dlsym(RTLD_DEFAULT, "CFStringGetCString");
         cfa_plwrite  = (cf_plwrite_t)  dlsym(RTLD_DEFAULT, "CFPropertyListWriteToANSIFile");
         cfa_retain   = (cf_retain_t)   dlsym(RTLD_DEFAULT, "CFRetain");
@@ -788,20 +860,65 @@ static uint32_t spa_probe103_legacy_mask(void)
     return SPA_BUFFERED_AAC_MASK;
 }
 
-static int spa_cf_get_i64(const void *dict, const char *name, int64_t *value)
+/* Returns 1 if key exists and CFLite coerces it to int64 (writes *value; note
+ * CFDictionaryGetInt64 also coerces CFBoolean/CFNull/etc., relied on by
+ * spa103_read_packet_format_apap), 0 if absent, -1 if non-coercible or
+ * CFString allocation failed. */
+static int spa_cf_try_get_i64(const void *dict, const char *name, int64_t *value)
 {
     void *key;
     int32_t err = 0;
     if (!dict || !name || !value) return 0;
     key = cfa_str(0, name, SPA_CFENC_UTF8);
-    if (!key) return 0;
+    if (!key) return -1;
     if (!cfa_dictget(dict, key)) {
         cfa_rel(key);
         return 0;
     }
     *value = cfa_dictgeti(dict, key, &err);
     cfa_rel(key);
-    return err == 0;
+    return err == 0 ? 1 : -1;
+}
+
+static int spa_cf_try_get_strict_i64(const void *dict, const char *name, int64_t *value)
+{
+    void *key;
+    const void *raw;
+    int32_t err = 0;
+    if (!dict || !name || !value) return 0;
+    key = cfa_str(0, name, SPA_CFENC_UTF8);
+    if (!key) return -1;
+    raw = cfa_dictget(dict, key);
+    if (!raw) {
+        cfa_rel(key);
+        return 0;
+    }
+    if (cfa_typeof && cfa_numtype && cfa_typeof(raw) != cfa_numtype()) {
+        cfa_rel(key);
+        return -1;
+    }
+    *value = cfa_dictgeti(dict, key, &err);
+    if (err != 0) {
+        cfa_rel(key);
+        return -1;
+    }
+    /* Reject fractional CFNumber reals (e.g. -0.5 -> 0) and NaN/Inf. */
+    if (cfa_dictgetd &&
+        *value > -(INT64_C(1) << 53) && *value < (INT64_C(1) << 53)) {
+        int32_t derr = 0;
+        double d = cfa_dictgetd(dict, key, &derr);
+        if (derr != 0 || !(d == d) || d != (double)(*value)) {
+            cfa_rel(key);
+            return -1;
+        }
+    }
+    cfa_rel(key);
+    return 1;
+}
+
+static int spa_cf_get_i64(const void *dict, const char *name, int64_t *value)
+{
+    return spa_cf_try_get_i64(dict, name, value) == 1;
 }
 
 static int spa_cf_get_string(const void *dict, const char *name,
@@ -814,7 +931,9 @@ static int spa_cf_get_string(const void *dict, const char *name,
     key = cfa_str(0, name, SPA_CFENC_UTF8);
     if (!key) return 0;
     value = cfa_dictget(dict, key);
-    if (value) result = cfa_strgetc(value, buffer, capacity) != 0;
+    if (value) result = cfa_strgetc(value, buffer,
+                                    capacity > (size_t)INT_MAX ? INT_MAX : (int)capacity,
+                                    SPA_CFENC_UTF8) != 0;
     cfa_rel(key);
     return result;
 }
@@ -988,6 +1107,67 @@ static void *spa_find_setup_stream(const void *request, int64_t wantedType)
     return found;
 }
 
+#if ENABLE_LOGGING
+/* Keep each SETUP on one line, including when a sender supplies whitespace. */
+static const char *spa_log_token(char *text)
+{
+    char *p;
+    if (!*text) return "<empty>";
+    for (p = text; *p; ++p)
+        if ((unsigned char)*p <= ' ' || *p == 0x7f) *p = '?';
+    return text;
+}
+
+static const char *spa_setup_log_string(const void *desc, const char *name,
+                                        char *buf, int size)
+{
+    void *key = cfa_str(0, name, SPA_CFENC_UTF8);
+    const void *value;
+    const char *result = "<unreadable>";
+    if (!key) return result;
+    value = cfa_dictget(desc, key);
+    if (!value) result = "<absent>";
+    else if (cfa_strgetc && (!cfa_typeof || cfa_typeof(value) == cfa_typeof(key)) &&
+             cfa_strgetc(value, buf, size, SPA_CFENC_UTF8))
+        result = spa_log_token(buf);
+    cfa_rel(key);
+    return result;
+}
+
+static void spa_log_audio_setup(const void *request, uint32_t sequence)
+{
+    void *key, *streams;
+    int i, count;
+    if (!request || !spa_cf_resolve()) return;
+    key = cfa_str(0, "streams", SPA_CFENC_UTF8);
+    if (!key) return;
+    streams = cfa_dictget(request, key);
+    cfa_rel(key);
+    count = streams ? cfa_arrcount(streams) : 0;
+    for (i = 0; i < count; ++i) {
+        const void *desc = cfa_arridx(streams, i);
+        int64_t type, index, format;
+        char mode[96], audio_type[96], client[MEDIA_NAV_BUNDLE_MAX];
+        char player[MEDIA_NAV_BUNDLE_MAX] = { 0 }, fmt[32] = "<absent>";
+        if (!desc || !spa_cf_get_i64(desc, "type", &type) || type < 100 || type > 103)
+            continue;
+        if (!spa_cf_get_i64(desc, "audioFormatIndex", &index)) index = -1;
+        if (spa_cf_get_i64(desc, "audioFormat", &format))
+            snprintf(fmt, sizeof(fmt), "%#llx", (unsigned long long)format);
+        /* Now Playing can still name the previous app. Never fill in a
+         * missing stream clientID from the independently updated iAP2 cache. */
+        media_nav_get_bundle_id(player, sizeof(player));
+        LOG_WARN(LOG_MODULE, "audio SETUP seq=%u type=%lld audioFormatIndex=%lld "
+                 "audioFormat=%s audioType=%s audioMode=%s clientID=%s nowPlayingBundleID=%s",
+                 (unsigned)sequence, (long long)type, (long long)index, fmt,
+                 spa_setup_log_string(desc, "audioType", audio_type, sizeof(audio_type)),
+                 spa_setup_log_string(desc, "audioMode", mode, sizeof(mode)),
+                 spa_setup_log_string(desc, "clientID", client, sizeof(client)),
+                 *player ? spa_log_token(player) : "<unknown>");
+    }
+}
+#endif
+
 static void spa_log_setup_i64(const void *desc, const char *key)
 {
     int64_t value;
@@ -1005,7 +1185,7 @@ static void spa_log_setup_string(const void *desc, const char *keyName)
     if (!key) return;
     value = cfa_dictget(desc, key);
     cfa_rel(key);
-    if (value && cfa_strgetc(value, buf, sizeof(buf)))
+    if (value && cfa_strgetc(value, buf, (int)sizeof(buf), SPA_CFENC_UTF8))
         LOG_INFO(LOG_MODULE, "probe103: request stream.%s=%s", keyName, buf);
 }
 
@@ -1129,13 +1309,13 @@ static void spa_state_trace_setup(const void *object, uint32_t sequence,
 
     if (features)
         STATE_TRACE("AIRPLAY_FEATURES",
-                    "phase=%s setup_seq=%u kind=proposed count=%ld "
+                    "phase=%s setup_seq=%u kind=proposed count=%d "
                     "mainBuffered=%d result=%d",
                     phase, (unsigned)sequence, cfa_arrcount(features),
                     spa_array_contains_string(features, "mainBuffered"), result);
     if (enabled)
         STATE_TRACE("AIRPLAY_FEATURES",
-                    "phase=%s setup_seq=%u kind=enabled count=%ld "
+                    "phase=%s setup_seq=%u kind=enabled count=%d "
                     "mainBuffered=%d result=%d",
                     phase, (unsigned)sequence, cfa_arrcount(enabled),
                     spa_array_contains_string(enabled, "mainBuffered"), result);
@@ -1192,7 +1372,7 @@ static void spa_log_feature_array(const char *label, const void *array)
     if (!cfa_strgetc) return;
     for (i = 0; i < count; i++) {
         void *item = cfa_arridx(array, i);
-        if (item && cfa_strgetc(item, value, sizeof(value)))
+        if (item && cfa_strgetc(item, value, (int)sizeof(value), SPA_CFENC_UTF8))
             LOG_INFO(LOG_MODULE, "probe103: %s[%ld]=%s", label, i, value);
     }
 }
@@ -1214,7 +1394,7 @@ static int spa_inspect_setup_request(void *request, uint32_t sequence)
     spa_log_setup_i64(desc, "timingPort");
     spa_log_setup_i64(desc, "eventPort");
     spa_log_setup_i64(desc, "dataPort");
-    spa_log_setup_i64(desc, "latencyMs");
+    spa_log_setup_i64(desc, "audioLatencyMs");
     spa_log_setup_i64(desc, "supportsDynamicStreamID");
     spa_log_setup_string(desc, "audioType");
     spa_write_setup103_plist(request, "request", sequence);
@@ -1393,8 +1573,10 @@ typedef int (*spa_http_process_t)(void *, void *);
 typedef void *(*spa_cf_create_plist_bytes_t)(const void *, size_t, uint32_t, uint32_t, int32_t *);
 typedef uint32_t (*spa_cf_type_id_t)(void);
 typedef void *(*spa_cf_dict_get_typed_t)(const void *, const void *, uint32_t, int32_t *);
-typedef long (*spa_cf_data_length_t)(const void *);
+typedef int (*spa_cf_data_length_t)(const void *);
 typedef const uint8_t *(*spa_cf_data_bytes_t)(const void *);
+/* Stock 210 libairplay.so @ 0x6b2fc takes 2 args (r2 is overwritten with r1);
+ * SDK 280/410.8 HTTPServer.h:424 takes 3 args. Gated by spa103_private_profile(). */
 typedef int (*spa_http_init_response_t)(void *, int);
 typedef int (*spa_http_send_response_t)(void *);
 typedef int (*spa_http_set_plist_response_t)(void *, void *, void *, int *);
@@ -1786,7 +1968,6 @@ typedef struct {
     int64_t rejectedCookieId;
     int haveRejectedCookieId;
     uint32_t rejectedCookieGeneration;
-    uint32_t flushEpoch;            /* bumped by every FLUSHBUFFERED, under the lock */
     /* The stereo upmixer holds its last 1024 output frames (21 ms).  Live =
      * it was fed since its last reset, so that tail is real audio; pending =
      * a decoder change asked for a reset that the render loop performs, after
@@ -1800,9 +1981,13 @@ typedef struct {
     int32_t *ring;                  /* spa103_ring_frames() * outputChannels S32_LE samples */
     uint32_t *ringSequence;         /* authenticated APAP owner of each PCM frame */
     uint32_t *ringRTP;
+    uint32_t *ringSampleOffset;     /* sample index within the owning packet's rendered PCM */
+    uint8_t *ringMediaValid;        /* 1 = real media frame, 0 = SPA_DELAY_LANE_NONE padding */
     size_t head;                    /* frame index of the oldest buffered frame */
     size_t fill;                    /* frames buffered */
     size_t reservedReadFrames;      /* copied to QSA scratch, not accepted yet */
+    uint32_t qsaCutPendingGen;      /* generation with an active prefix QSA discard in flight */
+    unsigned qsaCutPendingCount;    /* reference count guarding new peek reservations */
     uint64_t framesIn;
     uint64_t framesOut;
     uint64_t dropped;               /* frames overwritten because nothing drained */
@@ -1834,6 +2019,7 @@ typedef struct {
     uint32_t statsPeak[SPA_103_RENDER_MAX_CHANNELS];
     int32_t statsPrevious[SPA_103_RENDER_MAX_CHANNELS];
     int statsHavePrevious;
+    int statsSilent;
     uint32_t sampleRate;
     unsigned decoderChannels;       /* what the cookie asked the decoder to produce */
     const spa_apac_codec_api_t *apacCodec;  /* the dlopen'd APAC port, kept across a switch */
@@ -1847,8 +2033,20 @@ typedef struct {
     uint32_t inPacketOffset;       /* sample index committed within currentPacketRTP */
     uint32_t lastCommittedRTP;     /* next unplayed RTP sample after last QSA commit */
     int haveCommittedRTP;
+    spa103_transport_time_t apapSeed; /* latest unwrapped APAP (value,scale,rtp) for epoch conversion */
+    uint32_t apapSeedSeq;          /* 24-bit APAP sequence that populated apapSeed */
+    int apapSeedPruned;            /* 1 if apapSeed's owner was pruned (epoch-only, not available media) */
     uint64_t lastCommitNs;         /* monotonic timestamp of last QSA period commit */
-    int qsaDrained;                /* 1 right after QSA timeline/pause drain */
+    int qsaDrained;                /* 1 right after confirmed QSA timeline/pause discard */
+    uint32_t qsaSpanHead;
+    uint32_t qsaSpanCount;
+    uint64_t qsaSpanTotalFrames;
+    uint64_t qsaElapsedRemNs;
+    struct {
+        uint32_t frames;
+        uint32_t startRTP;
+        uint8_t mediaValid;
+    } qsaSpans[32];
     int64_t formatIndex;           /* active TLV-2 / SETUP index, corrected by cookie/PCM geometry */
     enum spa_decoded_pcm_kind decodedPcmKind;
     int64_t ignoredFormatIndex;    /* last announcement we had no decoder for, to log it once */
@@ -1863,15 +2061,33 @@ typedef struct {
     int atmosMode;
     int heightBassMgmtEnabled;
     int heightBassMgmtLive;
+    int heightBassMgmtInit;
+    float heightBassMgmtMix;
+    float centreFeedMix;
+    float centreFeedHeadroom;
+    uint8_t centreFeedProfile;
     spa_height_bass_mgmt_state_t heightBassMgmt;
+    float trimCGain;
+    float trimRGain;
     uint8_t lastDecodedFmt;
-    int height51Live;
-    int height51BedActive;
-    float height51Mix;
-    uint32_t height51BedPos;
-    uint32_t height51BedFill;
-    uint32_t height51BedFadePos;
-    float height51BedRing[(SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP) * SPA_PCM_5_1_CHANNELS];
+    /* Fixed buffered session clock (D = 1024 + 512*lookahead for SCENE, 0 for OFF)
+     * plus unified SoundCheck gain timeline, packet provenance tags, and dedicated
+     * 4ch native 5.1->5.1.2 height kernel. */
+    uint32_t sessionDelayFrames;
+    uint32_t nativeClockPos;
+    uint32_t nativeClockFill;
+    uint32_t upmixTailRem;
+    uint32_t nativeHeightTailRem;
+    float nativeDirectRing[(SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP) * SPA_PCM_5_1_2_CHANNELS];
+    float nativeGainRing[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint8_t delayLane[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint32_t delayTagSeq[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint32_t delayTagRtp[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint32_t delayTagOffset[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint8_t delayTagPruned[SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP];
+    uint32_t stereoGainPos;
+    float stereoGainRing[SPA_SCENE_LATENCY_FRAMES];
+    struct spa_native_height nativeHeight;
     struct spa_stereo_upmix stereoUpmix;
     struct spa_scene_mask_worker sceneMaskWorker;
     int sceneMaskWorkerStarted;
@@ -1880,7 +2096,66 @@ typedef struct {
 } spa103_render_t;
 
 #define SPA_HEIGHT51_MAX_DELAY_FRAMES (SPA_SCENE_LATENCY_FRAMES + SPA_SCENE_LOOKAHEAD_MAX * SCENE_MASK_HOP)
-#define SPA_HEIGHT51_FADE_FRAMES 960u /* 20 ms at 48 kHz */
+
+enum spa103_delay_lane {
+    SPA_DELAY_LANE_NONE = 0,
+    SPA_DELAY_LANE_DIRECT = 1,
+    SPA_DELAY_LANE_DIRECT_NH = 2,
+    SPA_DELAY_LANE_UPMIX = 3,
+    SPA_DELAY_LANE_DIRECT_51 = 4,
+    SPA_DELAY_LANE_DIRECT_512 = 5
+};
+
+/* Restore just the stock J525 front-to-centre feed on the clean matrix.
+ * Stock L/R -> bus C is -8 dB per input. The remaining C -> bus C path
+ * already supplies -3 dB, so the digital contribution is -5 dB per side.
+ * Use the emitted lane: the decoder may already have switched formats. */
+static inline void spa103_centre_feed(spa103_render_t *state, float *dst,
+                                      uint8_t lane, int enable51, int enable512,
+                                      float centreTrim)
+{
+    uint8_t profile;
+    float target, extra, room, gain;
+    if (lane == SPA_DELAY_LANE_DIRECT_512) {
+        profile = SPA_BUS_FMT_5_1_2;
+        target = enable512 ? 1.0f : 0.0f;
+    } else if (lane == SPA_DELAY_LANE_DIRECT_51 || lane == SPA_DELAY_LANE_DIRECT_NH) {
+        profile = SPA_BUS_FMT_5_1;
+        target = enable51 ? 1.0f : 0.0f;
+    } else {
+        state->centreFeedProfile = 0;
+        return;
+    }
+    if (state->centreFeedProfile != profile) {
+        state->centreFeedProfile = profile;
+        state->centreFeedMix = target;
+        state->centreFeedHeadroom = 1.0f;
+    } else if (state->centreFeedMix < target) {
+        state->centreFeedMix += SPA_TRIM_STEP_PER_FRAME;
+        if (state->centreFeedMix > target) state->centreFeedMix = target;
+    } else if (state->centreFeedMix > target) {
+        state->centreFeedMix -= SPA_TRIM_STEP_PER_FRAME;
+        if (state->centreFeedMix < target) state->centreFeedMix = target;
+    }
+    if (state->centreFeedMix == 0.0f) {
+        state->centreFeedHeadroom = 1.0f;
+        return;
+    }
+
+    /* Native C is already trimmed. Limit only the added feed, with fast
+     * attack and a 20 ms return to unity. No lookahead or linked ducking. */
+    extra = (dst[0] + dst[1]) * spa_trim_db_to_gain(-5) * centreTrim * state->centreFeedMix;
+    gain = state->centreFeedHeadroom + SPA_TRIM_STEP_PER_FRAME;
+    if (gain > 1.0f) gain = 1.0f;
+    room = 0.985f - (extra < 0.0f ? -dst[2] : dst[2]);
+    if (extra != 0.0f) {
+        float magnitude = extra < 0.0f ? -extra : extra;
+        if (magnitude * gain > room)
+            gain = room > 0.0f ? room / magnitude : 0.0f;
+        dst[2] += extra * gain;
+    }
+    state->centreFeedHeadroom = gain;
+}
 
 static spa103_render_t spa103_render = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -1888,20 +2163,234 @@ static spa103_render_t spa103_render = {
     .state = SPA_103_RENDER_IDLE
 };
 
+static void spa103_stereo_gain_reset_locked(void)
+{
+    size_t i;
+    for (i = 0; i < SPA_SCENE_LATENCY_FRAMES; i++)
+        spa103_render.stereoGainRing[i] = 1.0f;
+    spa103_render.stereoGainPos = 0u;
+}
+
+static void spa103_qsa_spans_reset_locked(void)
+{
+    spa103_render.qsaSpanHead = 0u;
+    spa103_render.qsaSpanCount = 0u;
+    spa103_render.qsaSpanTotalFrames = 0u;
+    spa103_render.qsaElapsedRemNs = 0u;
+}
+
+static void spa103_qsa_spans_age_locked(uint64_t nowNs)
+{
+    const uint32_t kCap = (uint32_t)(sizeof(spa103_render.qsaSpans) /
+                                     sizeof(spa103_render.qsaSpans[0]));
+    uint64_t dtNs, dtSec, dtSubNs, scaled, elapsedFrames;
+
+    if (spa103_render.qsaDrained || !spa103_render.qsaSpanCount ||
+        !spa_apap_lifecycle_playing(&spa103_render.lifecycle) ||
+        !spa103_render.lastCommitNs || nowNs <= spa103_render.lastCommitNs)
+        return;
+
+    dtNs = nowNs - spa103_render.lastCommitNs;
+    dtSec = dtNs / UINT64_C(1000000000);
+    dtSubNs = dtNs % UINT64_C(1000000000);
+    scaled = dtSubNs * SPA_SR + spa103_render.qsaElapsedRemNs;
+    elapsedFrames = dtSec * SPA_SR + scaled / UINT64_C(1000000000);
+    spa103_render.qsaElapsedRemNs = scaled % UINT64_C(1000000000);
+
+    if (elapsedFrames >= spa103_render.qsaSpanTotalFrames) {
+        spa103_qsa_spans_reset_locked();
+        return;
+    }
+    while (elapsedFrames > 0u && spa103_render.qsaSpanCount > 0u) {
+        uint32_t headIdx = spa103_render.qsaSpanHead;
+        if (elapsedFrames >= spa103_render.qsaSpans[headIdx].frames) {
+            elapsedFrames -= spa103_render.qsaSpans[headIdx].frames;
+            spa103_render.qsaSpanTotalFrames -= spa103_render.qsaSpans[headIdx].frames;
+            spa103_render.qsaSpanHead = (headIdx + 1u) % kCap;
+            spa103_render.qsaSpanCount--;
+        } else {
+            spa103_render.qsaSpans[headIdx].frames -= (uint32_t)elapsedFrames;
+            if (spa103_render.qsaSpans[headIdx].mediaValid)
+                spa103_render.qsaSpans[headIdx].startRTP += (uint32_t)elapsedFrames;
+            spa103_render.qsaSpanTotalFrames -= elapsedFrames;
+            elapsedFrames = 0u;
+        }
+    }
+}
+
+static void spa103_qsa_spans_push_locked(uint32_t frames, uint32_t startRTP, uint8_t mediaValid)
+{
+    const uint32_t kCap = (uint32_t)(sizeof(spa103_render.qsaSpans) /
+                                     sizeof(spa103_render.qsaSpans[0]));
+    const uint64_t qsaMax = (uint64_t)SPA_PCM_SINK_MIN_FRAGS * SPA_PCM_SINK_PERIOD_FRAMES;
+    if (!frames) return;
+    if (spa103_render.qsaSpanCount > 0u) {
+        uint32_t lastIdx = (spa103_render.qsaSpanHead + spa103_render.qsaSpanCount - 1u) % kCap;
+        if (spa103_render.qsaSpans[lastIdx].mediaValid == mediaValid &&
+            (!mediaValid ||
+             spa103_render.qsaSpans[lastIdx].startRTP +
+                 spa103_render.qsaSpans[lastIdx].frames == startRTP)) {
+            spa103_render.qsaSpans[lastIdx].frames += frames;
+            spa103_render.qsaSpanTotalFrames += frames;
+        } else {
+            if (spa103_render.qsaSpanCount == kCap) {
+                spa103_render.qsaSpanTotalFrames -=
+                    spa103_render.qsaSpans[spa103_render.qsaSpanHead].frames;
+                spa103_render.qsaSpanHead = (spa103_render.qsaSpanHead + 1u) % kCap;
+                spa103_render.qsaSpanCount--;
+            }
+            {
+                uint32_t idx = (spa103_render.qsaSpanHead + spa103_render.qsaSpanCount) % kCap;
+                spa103_render.qsaSpans[idx].frames = frames;
+                spa103_render.qsaSpans[idx].startRTP = startRTP;
+                spa103_render.qsaSpans[idx].mediaValid = mediaValid;
+                spa103_render.qsaSpanCount++;
+                spa103_render.qsaSpanTotalFrames += frames;
+            }
+        }
+    } else {
+        spa103_render.qsaSpanHead = 0u;
+        spa103_render.qsaSpans[0].frames = frames;
+        spa103_render.qsaSpans[0].startRTP = startRTP;
+        spa103_render.qsaSpans[0].mediaValid = mediaValid;
+        spa103_render.qsaSpanCount = 1u;
+        spa103_render.qsaSpanTotalFrames = frames;
+    }
+    while (spa103_render.qsaSpanTotalFrames > qsaMax && spa103_render.qsaSpanCount > 0u) {
+        uint64_t excess = spa103_render.qsaSpanTotalFrames - qsaMax;
+        uint32_t headIdx = spa103_render.qsaSpanHead;
+        if (excess >= spa103_render.qsaSpans[headIdx].frames) {
+            spa103_render.qsaSpanTotalFrames -= spa103_render.qsaSpans[headIdx].frames;
+            spa103_render.qsaSpanHead = (headIdx + 1u) % kCap;
+            spa103_render.qsaSpanCount--;
+        } else {
+            spa103_render.qsaSpans[headIdx].frames -= (uint32_t)excess;
+            if (spa103_render.qsaSpans[headIdx].mediaValid)
+                spa103_render.qsaSpans[headIdx].startRTP += (uint32_t)excess;
+            spa103_render.qsaSpanTotalFrames -= excess;
+        }
+    }
+}
+
 static void spa103_height51_reset_locked(int resetUpmix)
 {
-    if (resetUpmix && spa103_render.height51Live)
-        (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
-    if (spa103_render.height51BedFill || spa103_render.height51BedActive ||
-        spa103_render.height51Live) {
-        memset(spa103_render.height51BedRing, 0, sizeof(spa103_render.height51BedRing));
+    size_t i;
+    if (spa103_render.nativeClockFill || spa103_render.nativeClockPos) {
+        memset(spa103_render.nativeDirectRing, 0, sizeof(spa103_render.nativeDirectRing));
+        memset(spa103_render.delayLane, 0, sizeof(spa103_render.delayLane));
+        memset(spa103_render.delayTagSeq, 0, sizeof(spa103_render.delayTagSeq));
+        memset(spa103_render.delayTagRtp, 0, sizeof(spa103_render.delayTagRtp));
+        memset(spa103_render.delayTagOffset, 0, sizeof(spa103_render.delayTagOffset));
+        memset(spa103_render.delayTagPruned, 0, sizeof(spa103_render.delayTagPruned));
     }
-    spa103_render.height51Live = 0;
-    spa103_render.height51BedActive = 0;
-    spa103_render.height51Mix = 0.0f;
-    spa103_render.height51BedPos = 0;
-    spa103_render.height51BedFill = 0;
-    spa103_render.height51BedFadePos = 0;
+    for (i = 0; i < SPA_HEIGHT51_MAX_DELAY_FRAMES; i++)
+        spa103_render.nativeGainRing[i] = 1.0f;
+    spa103_stereo_gain_reset_locked();
+    spa103_render.nativeClockPos = 0u;
+    spa103_render.nativeClockFill = 0u;
+    spa103_render.upmixTailRem = 0u;
+    spa103_render.nativeHeightTailRem = 0u;
+    spa103_render.centreFeedProfile = 0;
+    spa103_render.trimCGain = 1.0f;
+    spa103_render.trimRGain = 1.0f;
+    spa_native_height_reset(&spa103_render.nativeHeight);
+    if (resetUpmix)
+        (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
+}
+
+static inline float spa103_sanitize_gain(const float *gain, size_t f)
+{
+    if (!gain) return 1.0f;
+    {
+        const float g = gain[f];
+        return (g == g && g <= 1.0e6f && g >= -1.0e6f) ? g : 0.0f;
+    }
+}
+
+/* Base-delay SoundCheck gain by SPA_SCENE_LATENCY_FRAMES (1024) for stereo SCENE routes;
+ * stereo_upmix's internal look_gain_ring adds 512*lookahead -> exact D alignment. */
+static const float *spa103_delay_stereo_gain_locked(const float *gain, size_t run,
+                                                    float *outGain)
+{
+    size_t f;
+    if (spa103_render.sessionDelayFrames == 0u ||
+        spa103_render.stereoUpmix.config.backend != SPA_STEREO_UPMIX_SCENE)
+        return gain;
+    for (f = 0; f < run; f++) {
+        const uint32_t pos = spa103_render.stereoGainPos;
+        outGain[f] = spa103_render.stereoGainRing[pos];
+        spa103_render.stereoGainRing[pos] = spa103_sanitize_gain(gain, f);
+        if (++spa103_render.stereoGainPos >= SPA_SCENE_LATENCY_FRAMES)
+            spa103_render.stereoGainPos = 0u;
+    }
+    return outGain;
+}
+
+/* Advance the fixed D-frame buffered session clock by `run` frames (strict 1-in, 1-out):
+ * pushes unscaled direct/fallback PCM, SoundCheck gain, lane id and packet tags, and emits
+ * the aligned [n - D] direct PCM (scaled by g[n - D]), lane id, tags, pruned flags and gain. */
+static void spa103_clock_advance_locked(const float *directIn, unsigned channels, size_t run,
+                                        const float *rawGain, uint8_t curLane,
+                                        uint32_t packetSequence, uint32_t packetRTP,
+                                        uint32_t sourceOffsetBase,
+                                        float *directOut, float *alignedGainOut,
+                                        uint8_t *outLane, uint32_t *outSeq,
+                                        uint32_t *outRtp, uint32_t *outOffset,
+                                        uint8_t *outMediaValid, uint8_t *outPruned)
+{
+    uint32_t D = spa103_render.sessionDelayFrames;
+    size_t f;
+    unsigned c;
+    if (D == 0u) {
+        for (f = 0; f < run; f++) {
+            const float g = spa103_sanitize_gain(rawGain, f);
+            if (alignedGainOut) alignedGainOut[f] = g;
+            outLane[f] = curLane;
+            outSeq[f] = packetSequence;
+            outRtp[f] = packetRTP;
+            if (outOffset) outOffset[f] = sourceOffsetBase + (uint32_t)f;
+            if (outMediaValid) outMediaValid[f] = curLane != (uint8_t)SPA_DELAY_LANE_NONE ? 1u : 0u;
+            outPruned[f] = 0u;
+            for (c = 0; c < channels; c++)
+                directOut[f * channels + c] = directIn[f * channels + c] * g;
+        }
+        return;
+    }
+    if (D > SPA_HEIGHT51_MAX_DELAY_FRAMES) D = SPA_HEIGHT51_MAX_DELAY_FRAMES;
+    for (f = 0; f < run; f++) {
+        const float *s = directIn + f * channels;
+        float *d = directOut + f * channels;
+        const uint32_t pos = spa103_render.nativeClockPos;
+        float *slot = spa103_render.nativeDirectRing + pos * SPA_PCM_5_1_2_CHANNELS;
+        const int ready = spa103_render.nativeClockFill >= D;
+        const float g_out = ready ? spa103_render.nativeGainRing[pos] : 1.0f;
+        const float g_in = spa103_sanitize_gain(rawGain, f);
+        const uint8_t emittedLane = ready ? spa103_render.delayLane[pos]
+                                          : (uint8_t)SPA_DELAY_LANE_NONE;
+
+        if (alignedGainOut) alignedGainOut[f] = g_out;
+        outLane[f] = emittedLane;
+        outSeq[f] = ready ? spa103_render.delayTagSeq[pos] : packetSequence;
+        outRtp[f] = ready ? spa103_render.delayTagRtp[pos] : packetRTP;
+        if (outOffset) outOffset[f] = ready ? spa103_render.delayTagOffset[pos] : 0u;
+        if (outMediaValid)
+            outMediaValid[f] = (ready && emittedLane != (uint8_t)SPA_DELAY_LANE_NONE) ? 1u : 0u;
+        outPruned[f] = ready ? spa103_render.delayTagPruned[pos] : 0u;
+        for (c = 0; c < channels; c++) {
+            const float delayed = ready ? slot[c] : 0.0f;
+            slot[c] = s[c];
+            d[c] = delayed * g_out;
+        }
+        for (; c < SPA_PCM_5_1_2_CHANNELS; c++) slot[c] = 0.0f;
+        spa103_render.nativeGainRing[pos] = g_in;
+        spa103_render.delayLane[pos] = curLane;
+        spa103_render.delayTagSeq[pos] = packetSequence;
+        spa103_render.delayTagRtp[pos] = packetRTP;
+        spa103_render.delayTagOffset[pos] = sourceOffsetBase + (uint32_t)f;
+        spa103_render.delayTagPruned[pos] = 0u;
+        if (++spa103_render.nativeClockPos >= D) spa103_render.nativeClockPos = 0u;
+        if (spa103_render.nativeClockFill < D) spa103_render.nativeClockFill++;
+    }
 }
 
 static void spa103_report_format_locked(uint8_t fmt)
@@ -1931,9 +2420,11 @@ static int spa_scene_mask_blob_status = -1;
 static void spa_scene_mask_blob_init_once(void)
 {
     const char *path = getenv(SPA_AUDIO_SCENE_MASK_BLOB_ENV);
+    unsigned char hdr[36];
     FILE *file;
-    size_t got;
-    int extra;
+    size_t got = 0;
+    int extra = EOF;
+    int embedded = 0;
 
     if (!path || !path[0]) return;
     file = fopen(path, "rb");
@@ -1942,21 +2433,36 @@ static void spa_scene_mask_blob_init_once(void)
                   path, errno);
         return;
     }
-    got = fread(&spa_scene_mask_blob_value, 1, sizeof(spa_scene_mask_blob_value), file);
-    extra = fgetc(file);
+    if (fread(hdr, 1, sizeof(hdr), file) == sizeof(hdr) &&
+        (memcmp(hdr, SVOC_MAGIC, 8) == 0 || memcmp(hdr, SVOC2_MAGIC, 8) == 0)) {
+        /* Unified SCNSPLT1/SCNSPLT2 carrier embeds the exact 32,544-byte SMSKNET1 trunk at offset 36. */
+        embedded = 1;
+        got = fread(&spa_scene_mask_blob_value, 1, sizeof(spa_scene_mask_blob_value), file);
+    } else {
+        rewind(file);
+        got = fread(&spa_scene_mask_blob_value, 1, sizeof(spa_scene_mask_blob_value), file);
+        extra = fgetc(file);
+    }
+    if (ferror(file)) {
+        fclose(file);
+        memset(&spa_scene_mask_blob_value, 0, sizeof(spa_scene_mask_blob_value));
+        LOG_ERROR(LOG_MODULE, "SCENE: mask blob read error path=%s; running without a mask", path);
+        return;
+    }
     fclose(file);
     /* weights_valid also refuses NaN/Inf weights and a zero feat_std: a
      * corrupt file of the right size would otherwise stick NaN into the net. */
-    if (got != sizeof(spa_scene_mask_blob_value) || extra != EOF ||
+    if (got != sizeof(spa_scene_mask_blob_value) || (!embedded && extra != EOF) ||
         !scene_mask_weights_valid(&spa_scene_mask_blob_value)) {
-        LOG_ERROR(LOG_MODULE, "SCENE: mask blob rejected path=%s bytes=%u%s (expected %u bytes of %s with finite weights); running without a mask",
-                  path, (unsigned)got, extra != EOF ? "+" : "",
+        LOG_ERROR(LOG_MODULE, "SCENE: mask blob rejected path=%s bytes=%u%s (expected %u bytes of %s or embedded trunk with finite weights); running without a mask",
+                  path, (unsigned)got, (!embedded && extra != EOF) ? "+" : "",
                   (unsigned)sizeof(spa_scene_mask_blob_value), SMASK_MAGIC);
         memset(&spa_scene_mask_blob_value, 0, sizeof(spa_scene_mask_blob_value));
         return;
     }
     spa_scene_mask_blob_status = 0;
-    LOG_WARN(LOG_MODULE, "SCENE: mask net ready path=%s bytes=%u", path, (unsigned)got);
+    LOG_WARN(LOG_MODULE, "SCENE: mask net ready path=%s bytes=%u%s",
+             path, (unsigned)got, embedded ? " (embedded trunk)" : "");
 }
 
 static const struct scene_mask_weights *spa_scene_runtime_mask_blob(void)
@@ -1970,6 +2476,7 @@ static const struct scene_mask_weights *spa_scene_runtime_mask_blob(void)
  * vocal row drives the centre).  Read once; every worker builds its own net from it
  * (scene_voc_init validates magic, widths, size and finiteness). */
 static unsigned char spa_scene_voc_blob_value[SVOC_BLOB_BYTES] SMASK_ALIGN16;
+static size_t spa_scene_voc_blob_len = 0;
 static int spa_scene_voc_blob_status = -1;
 
 static void spa_scene_voc_blob_init_once(void)
@@ -1986,13 +2493,24 @@ static void spa_scene_voc_blob_init_once(void)
         return;
     }
     got = fread(spa_scene_voc_blob_value, 1, sizeof(spa_scene_voc_blob_value), file);
+    if (ferror(file)) {
+        fclose(file);
+        LOG_ERROR(LOG_MODULE, "SCENE: vocal net blob read error path=%s; the centre keeps net c's vocal row", path);
+        return;
+    }
     extra = fgetc(file);
+    if (ferror(file)) {
+        fclose(file);
+        LOG_ERROR(LOG_MODULE, "SCENE: vocal net blob trailing read error path=%s; the centre keeps net c's vocal row", path);
+        return;
+    }
     fclose(file);
-    if (got != sizeof(spa_scene_voc_blob_value) || extra != EOF) {
-        LOG_ERROR(LOG_MODULE, "SCENE: vocal net blob rejected path=%s bytes=%u%s (expected %u); the centre keeps net c's vocal row",
+    if (got < 36u || extra != EOF) {
+        LOG_ERROR(LOG_MODULE, "SCENE: vocal net blob rejected path=%s bytes=%u%s (max %u); the centre keeps net c's vocal row",
                   path, (unsigned)got, extra != EOF ? "+" : "", (unsigned)sizeof(spa_scene_voc_blob_value));
         return;
     }
+    spa_scene_voc_blob_len = got;
     spa_scene_voc_blob_status = 0;
     LOG_WARN(LOG_MODULE, "SCENE: vocal net blob read path=%s bytes=%u", path, (unsigned)got);
 }
@@ -2007,9 +2525,12 @@ static struct scene_voc *spa_scene_voc_for_worker(struct scene_voc *voc,
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, spa_scene_voc_blob_init_once);
     if (spa_scene_voc_blob_status != 0) return NULL;
-    if (scene_voc_init(voc, spa_scene_voc_blob_value, sizeof(spa_scene_voc_blob_value)) != 0) {
+    if (scene_voc_init(voc, spa_scene_voc_blob_value, spa_scene_voc_blob_len) != 0) {
         LOG_ERROR(LOG_MODULE, "SCENE: vocal net blob is not one this build runs (magic, widths or a non-finite weight); the centre keeps net c's vocal row");
-        spa_scene_voc_blob_status = -1;
+        return NULL;
+    }
+    if (voc->version == 2 && upmix->profile != SPA_UPMIX_PROFILE_CLEAR_512) {
+        LOG_WARN(LOG_MODULE, "SCENE: SCNSPLT2 vocal net is clear_512-only; %s keeps net c on stock_51", path);
         return NULL;
     }
     if (voc->late && (!strcmp(path, "rt") || upmix->scene_lookahead < (uint32_t)voc->late + 3u)) {
@@ -2106,8 +2627,9 @@ static const spa_apac_codec_api_t *spa103_alternate_codec(const spa_apac_codec_a
 
 static const spa_apac_codec_api_t *spa103_codec_for_index(int64_t index);
 
-/* Called with the receiver lock NOT held. */
-static void spa103_render_start(uint32_t generation, int64_t formatIndex, int haveKey,
+/* Called with the receiver lock NOT held. Returns kNoMemoryErr if any ring or
+ * tag allocation failed so SETUP cleans up instead of publishing a dead port. */
+static int spa103_render_start(uint32_t generation, int64_t formatIndex, int haveKey,
                                 int packetFormatAPAP,
                                 size_t compressedBufferBytes,
                                 int haveSoundCheckTarget,
@@ -2147,6 +2669,8 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     free(spa103_render.ring);
     free(spa103_render.ringSequence);
     free(spa103_render.ringRTP);
+    free(spa103_render.ringSampleOffset);
+    free(spa103_render.ringMediaValid);
     spa_apap_lifecycle_dispose(&spa103_render.lifecycle);
     spa103_render.ring = (int32_t *)malloc((size_t)spa103_ring_frames() *
                                            outputChannels * sizeof(int32_t));
@@ -2154,6 +2678,10 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
         (size_t)spa103_ring_frames() * sizeof(uint32_t));
     spa103_render.ringRTP = (uint32_t *)malloc(
         (size_t)spa103_ring_frames() * sizeof(uint32_t));
+    spa103_render.ringSampleOffset = (uint32_t *)malloc(
+        (size_t)spa103_ring_frames() * sizeof(uint32_t));
+    spa103_render.ringMediaValid = (uint8_t *)malloc(
+        (size_t)spa103_ring_frames() * sizeof(uint8_t));
     spa_apap_lifecycle_init(&spa103_render.lifecycle,
                             compressedBufferBytes);
     LOG_INFO(LOG_MODULE,
@@ -2166,6 +2694,12 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     spa103_render.head = 0;
     spa103_render.fill = 0;
     spa103_render.reservedReadFrames = 0;
+    spa103_render.qsaCutPendingGen = 0;
+    spa103_render.qsaCutPendingCount = 0;
+    spa103_render.apapSeedSeq = 0;
+    spa103_render.apapSeedPruned = 0;
+    spa103_render.qsaDrained = 1;
+    spa103_qsa_spans_reset_locked();
     spa103_render.primed = 0;
     spa103_render.primeTargetFrames = spa103_prime_frames();
     spa103_render.rampFrames = SPA_103_RESUME_RAMP_FRAMES;
@@ -2197,6 +2731,7 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     memset(spa103_render.statsPeak, 0, sizeof(spa103_render.statsPeak));
     memset(spa103_render.statsPrevious, 0, sizeof(spa103_render.statsPrevious));
     spa103_render.statsHavePrevious = 0;
+    spa103_render.statsSilent = 0;
     spa103_render.foldReduction = 0.0f;
     spa103_render.railReduction = 0.0f;
     spa103_render.cookieId = 0;
@@ -2209,9 +2744,13 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     spa103_render.currentPacketRTP = 0;
     spa103_render.inPacketOffset = 0;
     spa103_render.lastCommittedRTP = 0;
+    memset(&spa103_render.apapSeed, 0, sizeof(spa103_render.apapSeed));
+    spa103_render.apapSeedSeq = 0;
+    spa103_render.apapSeedPruned = 0;
     spa103_render.haveCommittedRTP = 0;
     spa103_render.lastCommitNs = 0;
     spa103_render.qsaDrained = 1;
+    spa103_qsa_spans_reset_locked();
     spa103_render.formatIndex = formatIndex;
     spa103_render.decodedPcmKind = SPA_DECODED_PCM_OTHER;
     spa103_render.ignoredFormatIndex = -1;
@@ -2224,6 +2763,8 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     spa103_render.heightBassMgmtEnabled =
         (outputChannels == SPA_PCM_5_1_2_CHANNELS && config->heightBassMgmt) ? 1 : 0;
     spa103_render.heightBassMgmtLive = 0;
+    spa103_render.heightBassMgmtInit = 0;
+    spa103_render.heightBassMgmtMix = 0.0f;
     spa_height_bass_mgmt_reset(&spa103_render.heightBassMgmt);
     spa103_render.lastDecodedFmt = SPA_BUS_FMT_NONE;
     spa103_height51_reset_locked(0);
@@ -2269,6 +2810,13 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
     }
     spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix,
                                         __atomic_load_n(&spa_height_20, __ATOMIC_RELAXED));
+    /* Freeze buffered session delay D at SETUP (never changes on live height/level toggles). */
+    spa103_render.sessionDelayFrames =
+        (spa103_render.stereoUpmix.config.backend == SPA_STEREO_UPMIX_SCENE)
+        ? spa_stereo_upmix_scene_latency_frames(&spa103_render.stereoUpmix.config) : 0u;
+    spa_native_height_init(&spa103_render.nativeHeight,
+                           spa103_render.stereoUpmix.config.scene_lookahead);
+    spa103_height51_reset_locked(0);
     activeUpmixBackend = spa103_render.stereoUpmix.config.backend;
     activeFrontGainQ15 = spa103_render.stereoUpmix.config.front_gain_q15;
     activeLfeAssist = spa103_render.stereoUpmix.config.lfe_enabled != 0;
@@ -2276,7 +2824,8 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
         spa103_render.stereoUpmix.config.lfe_gain_q15 : 0;
 
     if (!spa103_render.ring || !spa103_render.ringSequence ||
-        !spa103_render.ringRTP)
+        !spa103_render.ringRTP || !spa103_render.ringSampleOffset ||
+        !spa103_render.ringMediaValid)
         state = SPA_103_RENDER_NO_MEMORY;
     else if (formatIndex != SPA_AAC_LC_44K_STEREO &&
              formatIndex != SPA_AAC_LC_48K_STEREO &&
@@ -2340,6 +2889,7 @@ static void spa103_render_start(uint32_t generation, int64_t formatIndex, int ha
         LOG_ERROR(LOG_MODULE,
                   "buffer103: optional APAC codec unavailable/rejected at %s; capture continues",
                   codecPath ? codecPath : "<unknown>");
+    return state == SPA_103_RENDER_NO_MEMORY ? kNoMemoryErr : 0;
 }
 
 static void spa103_render_stop(void)
@@ -2398,13 +2948,23 @@ static void spa103_render_stop(void)
     free(spa103_render.ring);
     free(spa103_render.ringSequence);
     free(spa103_render.ringRTP);
+    free(spa103_render.ringSampleOffset);
+    free(spa103_render.ringMediaValid);
     spa_apap_lifecycle_dispose(&spa103_render.lifecycle);
     spa103_render.ring = 0;
     spa103_render.ringSequence = 0;
     spa103_render.ringRTP = 0;
+    spa103_render.ringSampleOffset = 0;
+    spa103_render.ringMediaValid = 0;
     spa103_render.head = 0;
     spa103_render.fill = 0;
     spa103_render.reservedReadFrames = 0;
+    spa103_render.qsaCutPendingGen = 0;
+    spa103_render.qsaCutPendingCount = 0;
+    spa103_render.apapSeedSeq = 0;
+    spa103_render.apapSeedPruned = 0;
+    spa103_render.qsaDrained = 1;
+    spa103_qsa_spans_reset_locked();
     spa103_render.primed = 0;
     spa103_render.primeTargetFrames = 0;
     spa103_render.state = SPA_103_RENDER_IDLE;
@@ -2490,22 +3050,15 @@ static void spa103_trace_packet_anomaly(const char *stage, uint64_t count,
  * legitimately lose one complete record, so a discontinuity names a framing/sender
  * boundary, not a QSA problem.  FLUSHBUFFERED clears the baseline below because it may
  * intentionally move to a later inclusive boundary. */
-/* flushEpoch: the epoch the caller judged this packet against. */
-static void spa103_note_authenticated_sequence(const uint8_t *packet, int isApap,
-                                               uint32_t flushEpoch)
+/* Caller holds spa103_render.lock and has already verified this packet is not
+ * rejected by an intervening FLUSHBUFFERED. */
+static void spa103_note_authenticated_sequence_locked(uint32_t sequence,
+                                                      uint32_t *expectedOut,
+                                                      uint64_t *gapsOut)
 {
-    uint32_t sequence = spa103_packet_sequence(packet, isApap);
     uint32_t expected = 0;
     uint64_t gaps = 0;
 
-    pthread_mutex_lock(&spa103_render.lock);
-    if (spa103_render.flushEpoch != flushEpoch) {
-        /* A FLUSHBUFFERED landed since: this is a pre-flush packet, and its
-         * sequence written over the flush's cleared history made the first
-         * packet after a seek count as a gap (and reset the upmix again). */
-        pthread_mutex_unlock(&spa103_render.lock);
-        return;
-    }
     if (spa103_render.haveLastSequence) {
         expected = (spa103_render.lastSequence + 1u) & 0x00ffffffu;
         if (sequence != expected) {
@@ -2519,14 +3072,25 @@ static void spa103_note_authenticated_sequence(const uint8_t *packet, int isApap
             spa103_height51_reset_locked(0);
             spa_height_bass_mgmt_reset(&spa103_render.heightBassMgmt);
             spa103_render.heightBassMgmtLive = 0;
+            spa103_render.heightBassMgmtInit = 0;
+            spa103_render.heightBassMgmtMix = 0.0f;
             spa103_render.foldReduction = spa103_render.railReduction = 0.0f;
+            spa_soundcheck_discontinuity(&spa103_render.soundCheck);
+            spa103_render.haveExtensionMediaKind = 0;
+            spa103_render.haveExtensionLoudness = 0;
         }
     }
     spa103_render.lastSequence = sequence;
     spa103_render.haveLastSequence = 1;
-    pthread_mutex_unlock(&spa103_render.lock);
+    if (expectedOut) *expectedOut = expected;
+    if (gapsOut) *gapsOut = gaps;
+}
 
+static void spa103_trace_sequence_gap(uint32_t expected, uint32_t sequence,
+                                      uint64_t gaps)
+{
     (void)expected;
+    (void)sequence;
     if (gaps && spa103_trace_milestone(gaps))
         STATE_TRACE("BUFFERED_SEQUENCE_GAP",
                     "expected=%u actual=%u count=%llu",
@@ -2809,9 +3373,10 @@ static int spa103_open_packet(const uint8_t *key, const uint8_t *packet, size_t 
     return 1;
 }
 
-static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMedia);
-static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation);
-static int spa_pcm_sink_pause_drain(uint32_t generation);
+static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMedia,
+                                           int *drainedOut);
+static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation, int *drainedOut);
+static int spa_pcm_sink_pause_drain(uint32_t generation, int *drainedOut);
 static void spa_pcm_sink_check_speech_preempt(size_t playingFrames, uint64_t nowNs);
 
 static void spa103_render_arm_ramp_locked(size_t frames)
@@ -2829,9 +3394,47 @@ static void spa103_render_arm_ramp_locked(size_t frames)
     spa103_render.rampPos = 0;
 }
 
+static void spa103_deadline_after_ms(struct timespec *deadline, int milliseconds)
+{
+    clock_gettime(CLOCK_REALTIME, deadline);
+    deadline->tv_sec += milliseconds / 1000;
+    deadline->tv_nsec += (long)(milliseconds % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
+/* A codec can hold render.lock across decode. A stock writer may already
+ * hold the sink mutex when stop begins, so a check before a blocking lock
+ * alone would still deadlock teardown. Stop closes admission before taking
+ * the sink mutex and keeps it closed until the old workers are joined. */
+static int spa103_render_stopping;
+
+static int spa103_lock_for_sink(void)
+{
+    while (!__atomic_load_n(&spa103_render_stopping, __ATOMIC_ACQUIRE)) {
+        int rc = pthread_mutex_trylock(&spa103_render.lock);
+        if (rc == EBUSY) {
+            /* Wake immediately on normal decoder completion, while still
+             * rechecking the stop flag promptly on a wedged codec. */
+            struct timespec deadline;
+            spa103_deadline_after_ms(&deadline, 1);
+            rc = pthread_mutex_timedlock(&spa103_render.lock, &deadline);
+        }
+        if (!rc) {
+            if (!__atomic_load_n(&spa103_render_stopping, __ATOMIC_ACQUIRE)) return 1;
+            pthread_mutex_unlock(&spa103_render.lock);
+            return 0;
+        }
+        if (rc != ETIMEDOUT && rc != EINTR) return 0;
+    }
+    return 0;
+}
+
 static void spa103_render_arm_ramp(size_t frames)
 {
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return;
     spa103_render_arm_ramp_locked(frames);
     pthread_mutex_unlock(&spa103_render.lock);
 }
@@ -2859,7 +3462,6 @@ static int spa103_render_set_rate(uint32_t generation, int64_t rate)
      * spa103_render_decode_locked(), spa103_note_authenticated_sequence(). */
     spa_apap_lifecycle_set_rate(&spa103_render.lifecycle, rate);
     if (rate == 1) {
-        spa103_render.qsaDrained = 0;
         if (!previous) spa103_render_arm_ramp_locked(SPA_103_RESUME_RAMP_FRAMES);
         if (spa103_render.lastDecodedFmt != SPA_BUS_FMT_NONE) {
             uint8_t resumeFmt = spa103_render.lastDecodedFmt;
@@ -2878,17 +3480,21 @@ static int spa103_render_set_rate(uint32_t generation, int64_t rate)
     /* Stop any queued DMA audio immediately when pausing instead of letting up to
      * ~128 ms of pre-pause music play out to underrun, while keeping ring and
      * SCENE FIFO continuity intact for resume. */
-    if (shouldPauseDrain && spa_pcm_sink_pause_drain(generation)) {
-        pthread_mutex_lock(&spa103_render.lock);
-        if (spa103_render.generation == generation &&
-            !spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
-            spa103_render.qsaDrained = 1;
-            if (spa103_render.fill < spa103_reprime_frames()) {
-                spa103_render.primed = 0;
-                spa103_render.primeTargetFrames = spa103_reprime_frames();
+    if (shouldPauseDrain) {
+        int drained = 0;
+        if (spa_pcm_sink_pause_drain(generation, &drained) && drained) {
+            pthread_mutex_lock(&spa103_render.lock);
+            if (spa103_render.generation == generation &&
+                !spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
+                spa103_render.qsaDrained = 1;
+                spa103_qsa_spans_reset_locked();
+                if (spa103_render.fill < spa103_reprime_frames()) {
+                    spa103_render.primed = 0;
+                    spa103_render.primeTargetFrames = spa103_reprime_frames();
+                }
             }
+            pthread_mutex_unlock(&spa103_render.lock);
         }
-        pthread_mutex_unlock(&spa103_render.lock);
     }
 
     (void)packets;
@@ -2904,41 +3510,69 @@ static int spa103_render_set_rate(uint32_t generation, int64_t rate)
  * output frame, so the compressed and decoded queues use one boundary rule. */
 static size_t spa103_ring_prune_locked(const spa_apap_flush_range_t *range)
 {
-    size_t offset, kept = 0;
+    size_t offset, kept = 0, removed = 0;
     size_t oldFill = spa103_render.fill;
     const size_t capacity = spa103_ring_frames();
     const unsigned channels = spa103_render.outputChannels;
 
-    if (!spa103_render.ring || !spa103_render.ringSequence ||
-        !spa103_render.ringRTP || !oldFill || !channels)
-        return 0;
-    for (offset = 0; offset < oldFill; offset++) {
-        size_t source = (spa103_render.head + offset) % capacity;
-        size_t destination;
+    if (spa103_render.ring && spa103_render.ringSequence &&
+        spa103_render.ringRTP && oldFill && channels) {
+        for (offset = 0; offset < oldFill; offset++) {
+            size_t source = (spa103_render.head + offset) % capacity;
+            size_t destination;
 
-        if (spa_apap_flush_range_contains(
-                range, spa103_render.ringSequence[source],
-                spa103_render.ringRTP[source]))
-            continue;
-        destination = (spa103_render.head + kept) % capacity;
-        if (destination != source) {
-            memmove(spa103_render.ring + destination * channels,
-                    spa103_render.ring + source * channels,
-                    channels * sizeof(int32_t));
-            spa103_render.ringSequence[destination] =
-                spa103_render.ringSequence[source];
-            spa103_render.ringRTP[destination] = spa103_render.ringRTP[source];
+            if (spa_apap_flush_range_contains(
+                    range, spa103_render.ringSequence[source],
+                    spa103_render.ringRTP[source]))
+                continue;
+            destination = (spa103_render.head + kept) % capacity;
+            if (destination != source) {
+                memmove(spa103_render.ring + destination * channels,
+                        spa103_render.ring + source * channels,
+                        channels * sizeof(int32_t));
+                spa103_render.ringSequence[destination] =
+                    spa103_render.ringSequence[source];
+                spa103_render.ringRTP[destination] = spa103_render.ringRTP[source];
+                if (spa103_render.ringSampleOffset)
+                    spa103_render.ringSampleOffset[destination] =
+                        spa103_render.ringSampleOffset[source];
+                if (spa103_render.ringMediaValid)
+                    spa103_render.ringMediaValid[destination] =
+                        spa103_render.ringMediaValid[source];
+            }
+            kept++;
         }
-        kept++;
+        spa103_render.fill = kept;
+        removed += oldFill - kept;
     }
-    spa103_render.fill = kept;
-    return oldFill - kept;
+    /* Also invalidate matching pending frames still inside the D-frame session delay ring
+     * so bounded FLUSH cannot let an already-decoded excluded packet emerge later. */
+    if (spa103_render.sessionDelayFrames > 0u && spa103_render.nativeClockFill > 0u) {
+        uint32_t D = spa103_render.sessionDelayFrames;
+        uint32_t fill = spa103_render.nativeClockFill;
+        uint32_t k, start;
+        if (D > SPA_HEIGHT51_MAX_DELAY_FRAMES) D = SPA_HEIGHT51_MAX_DELAY_FRAMES;
+        if (fill > D) fill = D;
+        start = (spa103_render.nativeClockPos + D - fill) % D;
+        for (k = 0; k < fill; k++) {
+            uint32_t slot = (start + k) % D;
+            if (!spa103_render.delayTagPruned[slot] &&
+                spa103_render.delayLane[slot] != (uint8_t)SPA_DELAY_LANE_NONE &&
+                spa_apap_flush_range_contains(range,
+                                              spa103_render.delayTagSeq[slot],
+                                              spa103_render.delayTagRtp[slot])) {
+                spa103_render.delayTagPruned[slot] = 1u;
+                removed++;
+            }
+        }
+    }
+    return removed;
 }
 
 /* Defined beside the QSA ownership state below.  A prefix FLUSH is a new
  * media timeline, so pruning the software queues is not enough: periods which
  * were already accepted by QSA must be discarded as well. */
-static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation);
+static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation, int *drainedOut);
 
 /* Pioneer treats FLUSHBUFFERED as an inclusive range over both its compressed
  * packet queue and decoded output.  An until-only request is a prefix reset;
@@ -2948,28 +3582,66 @@ static int spa103_render_flush(uint32_t generation, const spa_apap_flush_range_t
 {
     size_t removedPackets = 0, removedBytes = 0, removedFrames = 0;
     size_t queuedPackets = 0, queuedBytes = 0;
-    int prefixReset;
+    size_t oldFill = 0, fillAfter = 0, primeTargetAfter = 0;
+    int prefixReset, reprimed = 0, primedAfter = 0;
+    int qsaCutArmed = 0;
 
     if (!range || !generation) return 0;
     prefixReset = !range->have_from_sequence && !range->have_from_rtp;
     pthread_mutex_lock(&spa103_render.lock);
+    if (spa103_render.generation != generation) {
+        pthread_mutex_unlock(&spa103_render.lock);
+        return 0;
+    }
+    if (prefixReset) {
+        if (spa103_render.qsaCutPendingGen != generation) {
+            spa103_render.qsaCutPendingGen = generation;
+            spa103_render.qsaCutPendingCount = 0u;
+        }
+        spa103_render.qsaCutPendingCount++;
+        qsaCutArmed = 1;
+    }
     /* Waiting releases render.lock: teardown/start may replace the generation
      * before QSA returns its reservation. Recheck on EVERY wake, not just entry. */
     while (spa103_render.generation == generation && spa103_render.reservedReadFrames)
         pthread_cond_wait(&spa103_render.readDone, &spa103_render.lock);
     if (spa103_render.generation != generation) {
+        if (qsaCutArmed && spa103_render.qsaCutPendingGen == generation &&
+            spa103_render.qsaCutPendingCount > 0u) {
+            spa103_render.qsaCutPendingCount--;
+            if (!spa103_render.qsaCutPendingCount)
+                spa103_render.qsaCutPendingGen = 0u;
+        }
         pthread_mutex_unlock(&spa103_render.lock);
         return 0;
     }
-    spa103_render.flushEpoch++;
+    if (!spa_apap_lifecycle_reserve_flush(&spa103_render.lifecycle, range)) {
+        if (qsaCutArmed && spa103_render.qsaCutPendingGen == generation &&
+            spa103_render.qsaCutPendingCount > 0u) {
+            spa103_render.qsaCutPendingCount--;
+            if (!spa103_render.qsaCutPendingCount)
+                spa103_render.qsaCutPendingGen = 0u;
+        }
+        pthread_mutex_unlock(&spa103_render.lock);
+        return -1;
+    }
+    oldFill = spa103_render.fill;
     spa_apap_lifecycle_begin_flush(&spa103_render.lifecycle, range,
                                    &removedPackets, &removedBytes);
     removedFrames = spa103_ring_prune_locked(range);
+    if (spa103_render.apapSeed.valid &&
+        spa_apap_flush_range_contains(range, spa103_render.apapSeedSeq,
+                                      (uint32_t)spa103_render.apapSeed.rtpTime)) {
+        spa103_render.apapSeedPruned = 1;
+    }
     /* The next authenticated packet reasserts its item loudness. Preserve the
-     * audible gain itself so a seek cannot jump to unity between packets. */
-    spa_soundcheck_discontinuity(&spa103_render.soundCheck);
-    spa103_render.haveExtensionMediaKind = 0;
-    spa103_render.haveExtensionLoudness = 0;
+     * audible gain itself so a seek cannot jump to unity between packets, and
+     * leave loudness/extension state undisturbed on an unrelated no-hit flush. */
+    if (prefixReset || removedPackets || removedFrames) {
+        spa_soundcheck_discontinuity(&spa103_render.soundCheck);
+        spa103_render.haveExtensionMediaKind = 0;
+        spa103_render.haveExtensionLoudness = 0;
+    }
     if (prefixReset) {
         if (spa103_render.decoder && spa103_render.codec)
             spa103_render.codec->reset(spa103_render.decoder);
@@ -2978,6 +3650,8 @@ static int spa103_render_flush(uint32_t generation, const spa_apap_flush_range_t
         spa103_height51_reset_locked(0);
         spa_height_bass_mgmt_reset(&spa103_render.heightBassMgmt);
         spa103_render.heightBassMgmtLive = 0;
+        spa103_render.heightBassMgmtInit = 0;
+        spa103_render.heightBassMgmtMix = 0.0f;
         spa103_render.lastDecodedFmt = SPA_BUS_FMT_NONE;
         spa103_render.foldReduction = spa103_render.railReduction = 0.0f;
         spa103_render.haveLastSequence = 0;
@@ -2985,28 +3659,63 @@ static int spa103_render_flush(uint32_t generation, const spa_apap_flush_range_t
         spa103_render.inPacketOffset = 0;
         spa103_render.lastCommittedRTP = 0;
         spa103_render.haveCommittedRTP = 0;
+        if (spa103_render.fill == 0u && spa103_render.lifecycle.queued_packets == 0u) {
+            memset(&spa103_render.apapSeed, 0, sizeof(spa103_render.apapSeed));
+            spa103_render.apapSeedSeq = 0;
+            spa103_render.apapSeedPruned = 0;
+        }
         spa103_render.lastCommitNs = 0;
-        spa103_render.qsaDrained = 1;
         spa103_render_arm_ramp_locked(SPA_103_SEEK_RAMP_FRAMES);
     }
-    spa103_render.primed = 0;
-    spa103_render.primeTargetFrames = spa103_reprime_frames();
+    /* Preserve a running prime across bounded edits that leave valid PCM in the
+     * ring; only re-arm reprime on a prefix reset or when a bounded edit
+     * actually empties a non-empty ring. */
+    reprimed = prefixReset || (oldFill != 0u && spa103_render.fill == 0u);
+    if (reprimed) {
+        spa103_render.primed = 0;
+        spa103_render.primeTargetFrames = spa103_reprime_frames();
+    }
+    fillAfter = spa103_render.fill;
+    primedAfter = spa103_render.primed;
+    primeTargetAfter = spa103_render.primeTargetFrames;
     queuedPackets = spa103_render.lifecycle.queued_packets;
     queuedBytes = spa103_render.lifecycle.queued_bytes;
     pthread_mutex_unlock(&spa103_render.lock);
     /* Keep the global lock order ioLock -> sink.lock -> render.lock.  In
      * particular, never enter QSA while holding render.lock: a concurrent
      * stock/detached write may already own ioLock and be reading this ring. */
-    if (prefixReset && !spa_pcm_sink_flush_buffered_timeline(generation)) return 0;
+    if (prefixReset) {
+        int drained = 0;
+        int flushed = spa_pcm_sink_flush_buffered_timeline(generation, &drained);
+        pthread_mutex_lock(&spa103_render.lock);
+        if (flushed && spa103_render.generation == generation && drained) {
+            spa103_render.qsaDrained = 1;
+            spa103_qsa_spans_reset_locked();
+        }
+        if (spa103_render.qsaCutPendingGen == generation &&
+            spa103_render.qsaCutPendingCount > 0u) {
+            spa103_render.qsaCutPendingCount--;
+            if (!spa103_render.qsaCutPendingCount)
+                spa103_render.qsaCutPendingGen = 0u;
+        }
+        pthread_mutex_unlock(&spa103_render.lock);
+        if (!flushed) return 0;
+    }
     LOG_WARN(LOG_MODULE,
              "buffer103: flush %s removed compressed=%u/%uB PCM=%u; "
-             "queued=%u/%uB restart after %u frames (%u ms)",
+             "queued=%u/%uB fill=%u %s %u frames (%u ms)",
              prefixReset ? "prefix-reset" : "bounded",
              (unsigned)removedPackets, (unsigned)removedBytes,
              (unsigned)removedFrames, (unsigned)queuedPackets,
-             (unsigned)queuedBytes,
-             spa103_reprime_frames(),
-             spa103_reprime_frames() * 1000u / SPA_SR);
+             (unsigned)queuedBytes, (unsigned)fillAfter,
+             primedAfter ? "continuing primed target" : "restart after",
+             (unsigned)(primedAfter ? primeTargetAfter
+                                    : (primeTargetAfter ? primeTargetAfter
+                                                        : spa103_prime_frames())),
+             (unsigned)((primedAfter ? primeTargetAfter
+                                     : (primeTargetAfter ? primeTargetAfter
+                                                         : spa103_prime_frames())) *
+                        1000u / SPA_SR));
     STATE_TRACE("BUFFERED_FLUSH_APPLIED",
                 "kind=%s removed_packets=%u removed_bytes=%u "
                 "removed_pcm_frames=%u queued_packets=%u queued_bytes=%u",
@@ -3017,41 +3726,83 @@ static int spa103_render_flush(uint32_t generation, const spa_apap_flush_range_t
     return 1;
 }
 
-/* Called only after the packet authenticated, so an unauthenticated header cannot move the flush
- * window. Returns 1 while the packet is inside the inclusive FLUSH range. */
-static int spa103_render_drop_for_flush(const uint8_t *packet, int isApap)
+static void spa103_invalidate_extension_meta_locked(void)
 {
-    uint32_t sequence = spa103_packet_sequence(packet, isApap);
-    uint32_t rtp = spa103_packet_rtp(packet, isApap);
+    spa_soundcheck_discontinuity(&spa103_render.soundCheck);
+    spa103_render.haveExtensionMediaKind = 0;
+    spa103_render.haveExtensionLoudness = 0;
+}
+
+/* Caller holds spa103_render.lock.  Rejects a taken queued packet marked by a
+ * concurrent FLUSHBUFFERED (including from-only requests with no pending upper
+ * edge) as well as any packet caught by flush windows installed since
+ * `startLifecycleEpoch`. */
+static int spa103_render_packet_flushed_locked(int fromQueue,
+                                               uint32_t startLifecycleEpoch,
+                                               uint32_t sequence, uint32_t rtp)
+{
+    if (fromQueue && spa_apap_lifecycle_inflight_discarded(&spa103_render.lifecycle)) {
+        spa103_invalidate_extension_meta_locked();
+        return 1;
+    }
+    if (spa103_render.lifecycle.flush_epoch != startLifecycleEpoch) {
+        int crossed = 0;
+        if (spa_apap_lifecycle_observe(&spa103_render.lifecycle,
+                                       sequence, rtp, &crossed)) {
+            spa103_invalidate_extension_meta_locked();
+            return 1;
+        }
+        if (spa_apap_lifecycle_matched_since(&spa103_render.lifecycle,
+                                             startLifecycleEpoch,
+                                             sequence, rtp)) {
+            spa_apap_lifecycle_note_drop(&spa103_render.lifecycle);
+            spa103_invalidate_extension_meta_locked();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Called only after the packet authenticated, so an unauthenticated header cannot move the flush
+ * window. Returns 1 while the packet is rejected by an active or intervening FLUSH range (including
+ * a from-only request that marked an inflight packet or landed since startLifecycleEpoch). */
+static int spa103_render_drop_for_flush(int fromQueue, uint32_t *lifecycleEpoch,
+                                        uint32_t sequence, uint32_t rtp)
+{
     uint64_t discarded = 0;
-    int drop, crossed = 0;
+    int drop = 0, crossed = 0;
 
     pthread_mutex_lock(&spa103_render.lock);
-    drop = spa_apap_lifecycle_observe(&spa103_render.lifecycle,
-                                      sequence, rtp, &crossed);
+    if (fromQueue && spa_apap_lifecycle_inflight_discarded(&spa103_render.lifecycle)) {
+        drop = 1;
+    } else {
+        drop = spa_apap_lifecycle_observe(&spa103_render.lifecycle,
+                                          sequence, rtp, &crossed);
+        if (!drop && lifecycleEpoch &&
+            spa103_render.lifecycle.flush_epoch != *lifecycleEpoch &&
+            spa_apap_lifecycle_matched_since(&spa103_render.lifecycle,
+                                             *lifecycleEpoch,
+                                             sequence, rtp)) {
+            spa_apap_lifecycle_note_drop(&spa103_render.lifecycle);
+            drop = 1;
+        }
+    }
+    if (drop)
+        spa103_invalidate_extension_meta_locked();
     discarded = spa103_render.lifecycle.current_flush_dropped;
+    if (lifecycleEpoch) *lifecycleEpoch = spa103_render.lifecycle.flush_epoch;
     pthread_mutex_unlock(&spa103_render.lock);
 
-    if (crossed)
+    if (crossed) {
         LOG_INFO(LOG_MODULE,
                  "buffer103: flush boundary crossed at seq=%u rtp=%u discarded=%llu",
                  (unsigned)sequence, (unsigned)rtp, (unsigned long long)discarded);
-    if (crossed)
         STATE_TRACE("BUFFERED_FLUSH_BOUNDARY",
                     "sequence=%u rtp=%u discarded=%llu",
                     (unsigned)sequence, (unsigned)rtp,
                     (unsigned long long)discarded);
+    }
     return drop;
-}
-
-static int spa103_render_flush_pending(void)
-{
-    int pending;
-
-    pthread_mutex_lock(&spa103_render.lock);
-    pending = spa103_render.lifecycle.flush_pending;
-    pthread_mutex_unlock(&spa103_render.lock);
-    return pending;
 }
 
 /* Copy of the magic cookie for `id`, or the only stored cookie when the stream never named one.
@@ -3088,8 +3839,9 @@ static uint8_t *spa103_copy_cookie(int haveId, int64_t id, size_t *sizeOut)
 /* Push one decoded packet, already in the DECLARED channel order, into the ring.  Overwrites the
  * oldest frames when nothing is draining; that is preferable to unbounded growth and to blocking
  * the socket reader, and it is counted. */
-static void spa103_ring_push_locked(const int32_t *pcm, size_t frames,
-                                    uint32_t sequence, uint32_t rtp)
+static void spa103_ring_push_ex_locked(const int32_t *pcm, size_t frames,
+                                       uint32_t sequence, uint32_t rtp,
+                                       uint32_t sampleOffsetBase, int mediaValid)
 {
     size_t at = 0;
 
@@ -3097,8 +3849,10 @@ static void spa103_ring_push_locked(const int32_t *pcm, size_t frames,
         !spa103_render.ringRTP || !frames)
         return;
     if (frames > spa103_ring_frames()) {
-        pcm += (frames - spa103_ring_frames()) * spa103_render.outputChannels;
-        spa103_render.dropped += frames - spa103_ring_frames();
+        const size_t skip = frames - spa103_ring_frames();
+        pcm += skip * spa103_render.outputChannels;
+        sampleOffsetBase += (uint32_t)skip;
+        spa103_render.dropped += skip;
         frames = spa103_ring_frames();
     }
     /* Normally a full ring keeps the newest audio by overwriting its oldest
@@ -3126,6 +3880,12 @@ static void spa103_ring_push_locked(const int32_t *pcm, size_t frames,
                 spa103_render.ringSequence[tail + tag] =
                     sequence & UINT32_C(0x00ffffff);
                 spa103_render.ringRTP[tail + tag] = rtp;
+                if (spa103_render.ringSampleOffset)
+                    spa103_render.ringSampleOffset[tail + tag] =
+                        sampleOffsetBase + (uint32_t)(at + tag);
+                if (spa103_render.ringMediaValid)
+                    spa103_render.ringMediaValid[tail + tag] =
+                        mediaValid ? 1u : 0u;
             }
         }
         if (spa103_render.fill + run > spa103_ring_frames()) {
@@ -3138,6 +3898,12 @@ static void spa103_ring_push_locked(const int32_t *pcm, size_t frames,
         }
         at += run;
     }
+}
+
+static void spa103_ring_push_locked(const int32_t *pcm, size_t frames,
+                                    uint32_t sequence, uint32_t rtp)
+{
+    spa103_ring_push_ex_locked(pcm, frames, sequence, rtp, 0u, 1);
 }
 
 /* Bounded, privacy-preserving PCM telemetry.  Mean absolute level, peak and zero-crossing rate are
@@ -3173,10 +3939,28 @@ static void spa103_pcm_stats_locked(const int32_t *pcm, size_t frames)
         unsigned logCh = channels >= SPA_PCM_5_1_2_CHANNELS ? SPA_PCM_5_1_2_CHANNELS : SPA_PCM_5_1_CHANNELS;
         uint32_t mean[SPA_103_RENDER_MAX_CHANNELS] = { 0 };
         uint32_t zcHz[SPA_103_RENDER_MAX_CHANNELS] = { 0 };
+        int allSilent = 1;
         for (channel = 0; channel < logCh; channel++) {
             mean[channel] = (uint32_t)(spa103_render.statsAbs[channel] / count);
             zcHz[channel] = (uint32_t)((spa103_render.statsZeroCrossings[channel] * SPA_SR) /
                                        (2u * count));
+            if (spa103_render.statsPeak[channel] != 0u) allSilent = 0;
+        }
+        if (allSilent && !spa103_render.statsSilent) {
+            spa103_render.statsSilent = 1;
+            LOG_WARN(LOG_MODULE,
+                     "buffer103: decoded PCM silent for %llu frames fill=%u in=%llu out=%llu drop=%llu",
+                     (unsigned long long)count, (unsigned)spa103_render.fill,
+                     (unsigned long long)spa103_render.framesIn,
+                     (unsigned long long)spa103_render.framesOut,
+                     (unsigned long long)spa103_render.dropped);
+        } else if (!allSilent && spa103_render.statsSilent) {
+            spa103_render.statsSilent = 0;
+            LOG_WARN(LOG_MODULE,
+                     "buffer103: decoded PCM resumed after silent window fill=%u in=%llu out=%llu",
+                     (unsigned)spa103_render.fill,
+                     (unsigned long long)spa103_render.framesIn,
+                     (unsigned long long)spa103_render.framesOut);
         }
         if (logCh == SPA_PCM_5_1_2_CHANNELS) {
             LOG_INFO(LOG_MODULE,
@@ -3213,6 +3997,44 @@ static void spa103_pcm_stats_locked(const int32_t *pcm, size_t frames)
         memset(spa103_render.statsZeroCrossings, 0,
                sizeof(spa103_render.statsZeroCrossings));
         memset(spa103_render.statsPeak, 0, sizeof(spa103_render.statsPeak));
+    }
+}
+
+/* Push rendered frames with per-frame delayed provenance tags (skipping any frames
+ * invalidated by a bounded FLUSH while they were inside the D-frame delay ring). */
+static void spa103_ring_push_tagged_locked(const int32_t *pcm,
+                                           const uint32_t *seq,
+                                           const uint32_t *rtp,
+                                           const uint32_t *sampleOffset,
+                                           const uint8_t *mediaValid,
+                                           const uint8_t *pruned,
+                                           size_t frames)
+{
+    const unsigned out = spa103_render.outputChannels;
+    size_t i = 0;
+
+    while (i < frames) {
+        size_t j;
+        uint32_t baseOff;
+        int valid;
+        if (pruned && pruned[i]) {
+            i++;
+            continue;
+        }
+        baseOff = sampleOffset ? sampleOffset[i] : 0u;
+        valid = mediaValid ? (mediaValid[i] != 0u) : 1;
+        j = i + 1u;
+        while (j < frames && !(pruned && pruned[j]) &&
+               seq[j] == seq[i] && rtp[j] == rtp[i] &&
+               ((mediaValid ? (mediaValid[j] != 0u) : 1) == valid) &&
+               (!valid || !sampleOffset || sampleOffset[j] == baseOff + (uint32_t)(j - i))) {
+            j++;
+        }
+        spa103_pcm_stats_locked(pcm + i * out, j - i);
+        spa103_ring_push_ex_locked(pcm + i * out, j - i, seq[i], rtp[i],
+                                   baseOff, valid);
+        spa103_render.framesIn += (j - i);
+        i = j;
     }
 }
 
@@ -3366,7 +4188,8 @@ static void spa103_quantize_f32_to_s32_locked(const float *input,
 
 enum spa103_render_frame_result {
     SPA103_RENDER_FRAME_CONSUMED = 0,
-    SPA103_RENDER_FRAME_RETRY = 1
+    SPA103_RENDER_FRAME_RETRY = 1,
+    SPA103_RENDER_FRAME_DROPPED_FLUSH = 2
 };
 
 static uint32_t spa103_cookie_generation_snapshot(void)
@@ -3447,15 +4270,16 @@ static void spa103_observe_extension_locked(const spa_apap_extension_t *ext)
     }
 }
 
-/* Preserve the delayed tail before a transition to audio that bypasses the
- * upmixer. FLUSH/seek/teardown intentionally discard stale audio instead.
- * Caller holds render.lock; scratch and gain arrays hold at most MAX_FRAMES. */
-static int spa103_upmix_drain_locked(float *renderedF32, int32_t *rendered,
-                                     uint32_t packetSequence, uint32_t packetRTP)
+/* Explicit end-of-stream drain helper (retained for unit tests; live route switches
+ * now preserve tails 1-for-1 inside the unified D-frame clock without adding delay). */
+static int __attribute__((unused))
+spa103_upmix_drain_locked(float *renderedF32, int32_t *rendered,
+                          uint32_t packetSequence, uint32_t packetRTP)
 {
     static const float silence[SPA_STEREO_UPMIX_MAX_FRAMES * 2];
     static float drain6[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_CHANNELS];
-    size_t left = spa_stereo_upmix_scene_latency_frames(&spa103_render.stereoUpmix.config);
+    size_t left = spa103_render.stereoUpmix.config.backend == SPA_STEREO_UPMIX_SCENE
+        ? spa_stereo_upmix_scene_latency_frames(&spa103_render.stereoUpmix.config) : 0u;
     const unsigned out = spa103_render.outputChannels;
     const unsigned upCh = spa103_render.stereoUpmix.config.output_channels;
     const int direct = (upCh == out);
@@ -3480,7 +4304,8 @@ static int spa103_upmix_drain_locked(float *renderedF32, int32_t *rendered,
     return 0;
 }
 
-static int spa103_render_frame(const uint8_t *packet, size_t length)
+static int spa103_render_frame_ex(const uint8_t *packet, size_t length, int fromQueue,
+                                  int haveStartEpoch, uint32_t initialStartEpoch)
 {
     static uint8_t plaintext[SPA_103_APAP_MAX_FRAME];
     static float decoded[SPA_103_RENDER_MAX_SAMPLES];
@@ -3493,13 +4318,22 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
     uint32_t frames = 0;
     uint32_t packetSequence = 0, packetRTP = 0;
     uint32_t cookieGeneration;
-    uint32_t flushEpoch;
+    uint32_t startLifecycleEpoch = 0;
+    uint32_t gapExpected = 0;
+    uint64_t gapCount = 0;
     uint64_t anomalyCount = 0;
     int openStage = 0, isApap = 1, rc, state;
 
     pthread_mutex_lock(&spa103_render.lock);
     state = spa103_render.state;
     isApap = spa103_render.packetFormatAPAP;
+    startLifecycleEpoch = haveStartEpoch ? initialStartEpoch
+                                         : spa103_render.lifecycle.flush_epoch;
+    if (fromQueue && spa_apap_lifecycle_inflight_discarded(&spa103_render.lifecycle)) {
+        spa103_invalidate_extension_meta_locked();
+        pthread_mutex_unlock(&spa103_render.lock);
+        return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+    }
     pthread_mutex_unlock(&spa103_render.lock);
     if (state != SPA_103_RENDER_WAITING && state != SPA_103_RENDER_RUNNING &&
         state != SPA_103_RENDER_COOKIE_FAILED && state != SPA_103_RENDER_UNSUPPORTED_LAYOUT)
@@ -3525,11 +4359,9 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
 
     packetSequence = spa103_packet_sequence(packet, isApap);
     packetRTP = spa103_packet_rtp(packet, isApap);
-    pthread_mutex_lock(&spa103_render.lock);
-    flushEpoch = spa103_render.flushEpoch;
-    pthread_mutex_unlock(&spa103_render.lock);
-    if (spa103_render_drop_for_flush(packet, isApap))
-        return SPA103_RENDER_FRAME_CONSUMED;
+    if (spa103_render_drop_for_flush(fromQueue, &startLifecycleEpoch,
+                                     packetSequence, packetRTP))
+        return SPA103_RENDER_FRAME_DROPPED_FLUSH;
 
     /* A refused cookie used to end the session's audio: the state stuck and
      * every later packet was swallowed here, so one transient decoder failure
@@ -3540,6 +4372,11 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
         int retry;
 
         pthread_mutex_lock(&spa103_render.lock);
+        if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                                packetSequence, packetRTP)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+        }
         retry = spa103_render.state == state &&
                 ((ext.hasMagicCookieId &&
                   (!spa103_render.haveRejectedCookieId ||
@@ -3554,22 +4391,49 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
     }
 
     pthread_mutex_lock(&spa103_render.lock);
+    if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                            packetSequence, packetRTP)) {
+        pthread_mutex_unlock(&spa103_render.lock);
+        return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+    }
     state = spa_apap_lifecycle_playing(&spa103_render.lifecycle);
     pthread_mutex_unlock(&spa103_render.lock);
     if (!state)
         return SPA103_RENDER_FRAME_RETRY; /* authenticated AU remains receiver-owned */
 
     if (!audioLength) {
-        spa103_note_authenticated_sequence(packet, isApap, flushEpoch);
         pthread_mutex_lock(&spa103_render.lock);
+        if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                                packetSequence, packetRTP)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+        }
+        if (!spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_RETRY;
+        }
+        spa103_note_authenticated_sequence_locked(packetSequence, &gapExpected, &gapCount);
         spa103_observe_extension_locked(&ext);
         spa103_render.stateOnlyPackets++;
         pthread_mutex_unlock(&spa103_render.lock);
+        spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
         return SPA103_RENDER_FRAME_CONSUMED;
     }
 
     if (spa103_render.probeFraming) {
-        spa103_note_authenticated_sequence(packet, isApap, flushEpoch);
+        pthread_mutex_lock(&spa103_render.lock);
+        if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                                packetSequence, packetRTP)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+        }
+        if (!spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_RETRY;
+        }
+        spa103_note_authenticated_sequence_locked(packetSequence, &gapExpected, &gapCount);
+        pthread_mutex_unlock(&spa103_render.lock);
+        spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
 #if ENABLE_AUDIO_DIAGNOSTICS
         static int reported;
         /* Elementary-stream dump for offline decoder work: 4-byte little-endian length, then
@@ -3625,6 +4489,11 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
      * connection and may land after the first APAP frame. */
     cookieGeneration = spa103_cookie_generation_snapshot();
     pthread_mutex_lock(&spa103_render.lock);
+    if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                            packetSequence, packetRTP)) {
+        pthread_mutex_unlock(&spa103_render.lock);
+        return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+    }
     if (!spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
         pthread_mutex_unlock(&spa103_render.lock);
         return SPA103_RENDER_FRAME_RETRY;
@@ -3655,17 +4524,30 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
         if (!cookie)
             cookie = spa103_copy_cookie(ext.hasMagicCookieId, (int64_t)ext.magicCookieId,
                                         &cookieSize);
-        if (!cookie) return SPA103_RENDER_FRAME_RETRY;
+        if (!cookie) {
+            pthread_mutex_lock(&spa103_render.lock);
+            if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                                    packetSequence, packetRTP)) {
+                pthread_mutex_unlock(&spa103_render.lock);
+                return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+            }
+            pthread_mutex_unlock(&spa103_render.lock);
+            return SPA103_RENDER_FRAME_RETRY;
+        }
 
         pthread_mutex_lock(&spa103_render.lock);
+        if (spa103_render_packet_flushed_locked(fromQueue, startLifecycleEpoch,
+                                                packetSequence, packetRTP)) {
+            pthread_mutex_unlock(&spa103_render.lock);
+            free(cookie);
+            return SPA103_RENDER_FRAME_DROPPED_FLUSH;
+        }
         if (!spa_apap_lifecycle_playing(&spa103_render.lifecycle)) {
             pthread_mutex_unlock(&spa103_render.lock);
             free(cookie);
             return SPA103_RENDER_FRAME_RETRY;
         }
-        pthread_mutex_unlock(&spa103_render.lock);
-        spa103_note_authenticated_sequence(packet, isApap, flushEpoch);
-        pthread_mutex_lock(&spa103_render.lock);
+        spa103_note_authenticated_sequence_locked(packetSequence, &gapExpected, &gapCount);
         spa_soundcheck_discontinuity(&spa103_render.soundCheck);
         spa103_render.haveExtensionMediaKind = 0;
         spa103_render.haveExtensionLoudness = 0;
@@ -3689,6 +4571,8 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
         spa103_render.upmixResetPending = 1;
         spa_height_bass_mgmt_reset(&spa103_render.heightBassMgmt);
         spa103_render.heightBassMgmtLive = 0;
+        spa103_render.heightBassMgmtInit = 0;
+        spa103_render.heightBassMgmtMix = 0.0f;
         spa103_render.foldReduction = 0.0f;
         spa103_render.railReduction = 0.0f;
         spa103_render.decodedPcmKind = SPA_DECODED_PCM_OTHER;
@@ -3718,6 +4602,7 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
         if (!spa103_render.codec) {
             pthread_mutex_unlock(&spa103_render.lock);
             free(cookie);
+            spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
             return SPA103_RENDER_FRAME_CONSUMED;
         }
         if (spa103_render.decoder && spa103_render.codec) {
@@ -3820,6 +4705,7 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
                             (unsigned)sampleRate, (unsigned)channels,
                             (unsigned)frameLength, (unsigned)info.channelLayoutTag,
                             spa103_decoded_pcm_kind_name(decodedPcmKind));
+                spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
                 return SPA103_RENDER_FRAME_CONSUMED;
                 }
             }
@@ -3893,9 +4779,7 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
                         (unsigned)spa103_render.outputChannels);
         }
     } else {
-        pthread_mutex_unlock(&spa103_render.lock);
-        spa103_note_authenticated_sequence(packet, isApap, flushEpoch);
-        pthread_mutex_lock(&spa103_render.lock);
+        spa103_note_authenticated_sequence_locked(packetSequence, &gapExpected, &gapCount);
         spa103_observe_extension_locked(&ext);
         if (ext.hasFormatIndex &&
             !spa103_codec_for_index((int64_t)ext.formatIndex)) {
@@ -3910,34 +4794,20 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
         }
     }
 
-    /* The flush window was tested above and the lock dropped since.  A
-     * FLUSHBUFFERED from the control thread fits in between: it prunes the
-     * ring and resets the decoder, and this packet -- already judged against
-     * the old window -- would then be decoded into the fresh decoder and
-     * pushed, a blip of pre-seek audio at the new position.  Judge it again
-     * if a flush happened. */
-    if (spa103_render.flushEpoch != flushEpoch) {
-        int crossed = 0;
-
-        if (spa_apap_lifecycle_observe(&spa103_render.lifecycle, packetSequence,
-                                       packetRTP, &crossed)) {
-            pthread_mutex_unlock(&spa103_render.lock);
-            return SPA103_RENDER_FRAME_CONSUMED;
-        }
-    }
-
     spa103_render.decodeCalls++;
     rc = spa103_render.codec->decodeF32(spa103_render.decoder, audio, audioLength,
                                         decoded, SPA_103_RENDER_MAX_SAMPLES, &frames);
     if (rc != SPA_APAC_OK) {
         anomalyCount = ++spa103_render.decodeFailed;
         pthread_mutex_unlock(&spa103_render.lock);
+        spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
         spa103_trace_packet_anomaly("decode", anomalyCount, rc);
         return SPA103_RENDER_FRAME_CONSUMED;
     }
     if (!frames) {
         anomalyCount = ++spa103_render.zeroFrameDecodes;
         pthread_mutex_unlock(&spa103_render.lock);
+        spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
         spa103_trace_packet_anomaly("zero-pcm", anomalyCount, rc);
         return SPA103_RENDER_FRAME_CONSUMED;
     }
@@ -3951,6 +4821,7 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
             frames > SPA_103_RENDER_MAX_SAMPLES / dch) {
             anomalyCount = ++spa103_render.decodeFailed;
             pthread_mutex_unlock(&spa103_render.lock);
+            spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
             spa103_trace_packet_anomaly("decode-output", anomalyCount,
                                         SPA_APAC_ERR_OUTPUT_SPACE);
             return SPA103_RENDER_FRAME_CONSUMED;
@@ -3974,81 +4845,73 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
          * wrote beyond decoded[8192].  Keep decoded as the source and render
          * bounded, chronological blocks into a separate PCM8-sized buffer. */
         while (at < renderFrames) {
+            static const float silenceStereo[SPA_STEREO_UPMIX_MAX_FRAMES * 2];
+            static const float silenceBed[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+            static float foldedStereo[SPA_STEREO_UPMIX_MAX_FRAMES * 2];
+            static float directIn[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+            static float directOut[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+            static float upmixOut[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+            static float upmix6[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_CHANNELS];
+            static float nhOut[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+            static float alignedGain[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static float stereoGainBuf[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static float unityGain[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint8_t outLane[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint32_t outSeq[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint32_t outRtp[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint32_t outOffset[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint8_t outMediaValid[SPA_STEREO_UPMIX_MAX_FRAMES];
+            static uint8_t outPruned[SPA_STEREO_UPMIX_MAX_FRAMES];
             const float *src = decoded + (sourceStart + at) * dch;
             enum spa_decoded_pcm_action action = spa_select_decoded_pcm_action(
                 spa103_render.decodedPcmKind, dch, out,
                 spa103_render.sampleRate);
             size_t run = renderFrames - at;
-            int soundCheckApplied = 0;
+            size_t f;
             int ranHeightBassMgmt = 0;
-
-            if (run > SPA_STEREO_UPMIX_MAX_FRAMES)
-                run = SPA_STEREO_UPMIX_MAX_FRAMES;
-
-            /* Which way this run goes.  The SCENE upmixer emits 6ch (5.1) and is
-             * cleanly zero-padded to 8ch (ch6=ch7=0) when the sink is 5.1.2. */
             const int curSpatialEnable = __atomic_load_n(&spa_spatial_enable, __ATOMIC_RELAXED);
             const int curUpmixLevel    = __atomic_load_n(&spa_upmix_level, __ATOMIC_RELAXED);
             const int curHeight20      = __atomic_load_n(&spa_height_20, __ATOMIC_RELAXED);
             const int curHeight51      = __atomic_load_n(&spa_height_51, __ATOMIC_RELAXED);
-            {
-                const int upmixOutOk = (out == SPA_PCM_5_1_CHANNELS || out == SPA_PCM_5_1_2_CHANNELS);
-                const int is512Input =
-                    spa103_render.decodedPcmKind == SPA_DECODED_PCM_APAC_5_1_2 &&
-                    dch == SPA_PCM_5_1_2_CHANNELS;
-                const int spatialFold51 =
-                    action == SPA_DECODED_PCM_ACTION_REORDER_5_1 && !curSpatialEnable && upmixOutOk;
-                const int spatialFold512 =
-                    is512Input && !curSpatialEnable && upmixOutOk;
-                const int viaUpmix =
-                    spatialFold51 || spatialFold512 ||
-                    action == SPA_DECODED_PCM_ACTION_STEREO_UPMIX;
+            const uint32_t D           = spa103_render.sessionDelayFrames;
+            const int upmixOutOk       = (out == SPA_PCM_5_1_CHANNELS || out == SPA_PCM_5_1_2_CHANNELS);
+            const int is512Input       =
+                spa103_render.decodedPcmKind == SPA_DECODED_PCM_APAC_5_1_2 &&
+                dch == SPA_PCM_5_1_2_CHANNELS;
+            const int spatialFold      =
+                (action == SPA_DECODED_PCM_ACTION_REORDER_5_1 || is512Input) &&
+                !curSpatialEnable && upmixOutOk;
+            const float *rawGain;
+            const float *upmixSrc = NULL;
+            const float *nhSrc = NULL;
+            uint8_t curLane = (uint8_t)SPA_DELAY_LANE_DIRECT;
+            int upmixOk = 0;
+            int resetUpmixAfter = 0;
+            int resetNhAfter = 0;
 
-                if (viaUpmix) {
-                    /* stereo -> stereo across a decoder change, or returning from 5.1 height synthesis */
-                    if (spa103_render.upmixResetPending || spa103_render.height51Live ||
-                        spa103_render.height51BedActive || spa103_render.height51BedFill) {
-                        spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, curUpmixLevel);
-                        spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, curHeight20);
-                        (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
-                        spa103_render.upmixResetPending = 0;
-                        spa103_render.upmixLive = 0;
-                        spa103_height51_reset_locked(0);
-                    }
-                } else if (spa103_render.upmixLive || spa103_render.upmixResetPending) {
-                    /* Upmixed audio is followed by audio that bypasses the
-                     * upmixer (a stereo item into a discrete 5.1/5.1.2 one, or
-                     * Spatial switched back on inside an item). */
-                    if (spa103_render.upmixLive && upmixOutOk) {
-                        (void)spa103_upmix_drain_locked(renderedF32, rendered, packetSequence, packetRTP);
-                    }
-                    spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, curUpmixLevel);
-                    spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, curHeight20);
-                    (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
-                    spa103_render.upmixLive = spa103_render.upmixResetPending = 0;
-                    spa103_height51_reset_locked(0);
-                }
+            if (run > SPA_STEREO_UPMIX_MAX_FRAMES)
+                run = SPA_STEREO_UPMIX_MAX_FRAMES;
+
+#ifdef CARPLAY_CABIN_LAB
+            /* Trimmed decoder samples, before fold, gain, delay and mapping. */
+            cabin_push(CABIN_BUFFERED, src, run, dch, spa103_render.sampleRate,
+                       spa103_render.decodedPcmKind == SPA_DECODED_PCM_OTHER ? CABIN_UNKNOWN : 0,
+                       spa103_render.decodedPcmKind);
+#endif
+            /* Contiguous decoder/cookie change: reset song-level upmix state without
+             * discarding any pending D-frame tail or adding extra silence frames. */
+            if (spa103_render.upmixResetPending) {
+                (void)spa_stereo_upmix_scene_track_change(&spa103_render.stereoUpmix);
+                spa103_render.upmixResetPending = 0;
             }
 
-            if (((action == SPA_DECODED_PCM_ACTION_REORDER_5_1) ||
-                 (spa103_render.decodedPcmKind == SPA_DECODED_PCM_APAC_5_1_2 &&
-                  dch == SPA_PCM_5_1_2_CHANNELS)) &&
-                !curSpatialEnable &&
-                (out == SPA_PCM_5_1_CHANNELS || out == SPA_PCM_5_1_2_CHANNELS)) {
-                /* Live Spatial Audio = Off override during an active APAC 5.1 or 5.1.2 session:
-                 * fold to ITU 2.0 stereo (L, R) and route through the stereo upmixer
-                 * (or 2.0 passthrough when UpMix=Off), zero-padding ch6/7 in 8ch mode. */
-                static float foldedStereo[SPA_STEREO_UPMIX_MAX_FRAMES * 2];
-                static float upmix6[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_CHANNELS];
-                const float *gain = spa_soundcheck_take_gains(
-                    &spa103_render.soundCheck, spa103_render.soundCheckGain, run);
-                const unsigned upCh = spa103_render.stereoUpmix.config.output_channels;
-                const int direct = (upCh == out);
-                float *upDst = direct ? renderedF32 : upmix6;
+            rawGain = spa_soundcheck_take_gains(
+                &spa103_render.soundCheck, spa103_render.soundCheckGain, run);
+
+            /* 1. Prepare current-timestamp direct/fallback PCM and select the active lane. */
+            if (spatialFold) {
                 const int is512 = (dch == SPA_PCM_5_1_2_CHANNELS);
-                size_t f;
                 spa103_report_format_locked(SPA_BUS_FMT_2_0);
-                soundCheckApplied = 1;
                 for (f = 0; f < run; f++) {
                     const float *s = src + f * dch;
                     const float kM3db = 0.70710678f;
@@ -4067,15 +4930,15 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
                         l = (s[1] + c_m3db + ls_m3db) * keep;
                         r = (s[2] + c_m3db + rs_m3db) * keep;
                     }
-                    float al = l < 0.0f ? -l : l;
-                    float ar = r < 0.0f ? -r : r;
-                    float peak = al > ar ? al : ar;
-
-                    if (peak > 1.0f) {
-                        const float k = 1.0f / peak;
-
-                        l *= k; r *= k;
-                        keep *= k;
+                    {
+                        float al = l < 0.0f ? -l : l;
+                        float ar = r < 0.0f ? -r : r;
+                        float peak = al > ar ? al : ar;
+                        if (peak > 1.0f) {
+                            const float k = 1.0f / peak;
+                            l *= k; r *= k;
+                            keep *= k;
+                        }
                     }
                     spa103_render.foldReduction = (1.0f - keep) * (1.0f - 1.0f / 7200.0f);
                     if (spa103_render.foldReduction < 1.0e-5f)
@@ -4083,231 +4946,299 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
                     foldedStereo[f * 2 + 0] = l;
                     foldedStereo[f * 2 + 1] = r;
                 }
-                spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, curUpmixLevel);
-                spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, curHeight20);
-                rc = (direct || upCh == SPA_PCM_5_1_CHANNELS)
-                    ? spa_stereo_upmix_process_gain_f32(&spa103_render.stereoUpmix,
-                                                        foldedStereo, run, upDst, run,
-                                                        gain)
-                    : SPA_STEREO_UPMIX_ERROR_CONFIG;
-                spa103_render.upmixLive = 1;
-                spa103_render.upmixLastGain = gain ? gain[run - 1] : 1.0f;
-                if (rc != SPA_STEREO_UPMIX_OK) {
-                    spa103_widen_f32(foldedStereo, 2u, renderedF32, out, run);
-                    spa_soundcheck_scale_f32(renderedF32, run, out, gain);
-                } else if (!direct) {
-                    spa103_widen_f32(upmix6, upCh, renderedF32, out, run);
-                }
+                spa103_widen_f32(foldedStereo, 2u, directIn, out, run);
+                curLane = (uint8_t)SPA_DELAY_LANE_UPMIX;
+                upmixSrc = foldedStereo;
             } else if (action == SPA_DECODED_PCM_ACTION_REORDER_5_1) {
-                /* Native 5.1 APAC stream. */
                 const int canHeight51 =
+                    D > 0u &&
                     out == SPA_PCM_5_1_2_CHANNELS &&
+                    spa103_render.stereoUpmix.config.profile == SPA_UPMIX_PROFILE_CLEAR_512 &&
                     spa103_render.stereoUpmix.config.output_channels == SPA_PCM_5_1_2_CHANNELS &&
-                    spa103_render.stereoUpmix.config.backend == SPA_STEREO_UPMIX_SCENE;
+                    spa103_render.nativeHeight.initialized;
                 spa103_report_format_locked(SPA_BUS_FMT_5_1);
                 if (out == SPA_PCM_5_1_CHANNELS)
-                    spa_reorder_5_1_decoder_to_declared_f32(src, run, renderedF32);
+                    spa_reorder_5_1_decoder_to_declared_f32(src, run, directIn);
                 else
-                    spa103_reorder_5_1_f32(src, renderedF32, out, run);
-                /* Optional Height effect synthesis (5.1 -> 5.1.2): time-aligns native
-                 * L/R/C/LFE/Ls/Rs [0..5] to SCENE's exact STFT + lookahead latency so
-                 * TFL/TFR [6..7] stay inside the 6.6/7.35 ms Haas pre-delay window,
-                 * and crossfades smoothly over 20 ms on live enable/disable. */
-                if (canHeight51) {
-                    static float feed51[SPA_STEREO_UPMIX_MAX_FRAMES * 2];
-                    static float height8[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
-                    uint32_t lat = spa_stereo_upmix_scene_latency_frames(&spa103_render.stereoUpmix.config);
-                    const float *gain = spa_soundcheck_take_gains(
-                        &spa103_render.soundCheck, spa103_render.soundCheckGain, run);
-                    const int wantHeight51 = curHeight51 != 0;
-                    const float fadeStep = 1.0f / (float)SPA_HEIGHT51_FADE_FRAMES;
-                    int runScene = 0;
-                    size_t f;
-
-                    if (lat == 0u || lat > SPA_HEIGHT51_MAX_DELAY_FRAMES)
-                        lat = SPA_SCENE_LATENCY_FRAMES;
-
-                    if (wantHeight51 && !spa103_render.height51BedActive) {
-                        spa103_render.height51BedActive = 1;
-                        /* If enabled from frame 0 of the track, start 100% delayed (exact match
-                         * with SCENE prime); if toggled mid-track, crossfade bed over 20 ms. */
-                        spa103_render.height51BedFadePos =
-                            (spa103_render.height51BedFill == 0u) ? SPA_HEIGHT51_FADE_FRAMES : 0u;
-                    }
-                    if (wantHeight51 || (spa103_render.height51Live && spa103_render.height51Mix > 0.0f)) {
-                        for (f = 0; f < run; f++) {
-                            const float *d = renderedF32 + f * out;
-                            feed51[f * 2 + 0] = 0.5f * (d[0] + d[4]);
-                            feed51[f * 2 + 1] = 0.5f * (d[1] + d[5]);
-                        }
-                        runScene = 1;
-                    }
-
-                    spa_soundcheck_scale_f32(renderedF32, run, out, gain);
-                    soundCheckApplied = 1;
-
-                    /* Record SoundCheck-scaled 5.1 bed into the latency ring and replace
-                     * [0..5] with the latency-aligned bed whenever height51BedActive is on. */
-                    for (f = 0; f < run; f++) {
-                        float *d = renderedF32 + f * out;
-                        float *slot = spa103_render.height51BedRing +
-                                      spa103_render.height51BedPos * SPA_PCM_5_1_CHANNELS;
-                        float delayed[SPA_PCM_5_1_CHANNELS];
-                        unsigned c;
-                        for (c = 0; c < SPA_PCM_5_1_CHANNELS; c++) {
-                            delayed[c] = (spa103_render.height51BedFill >= lat) ? slot[c] : 0.0f;
-                            slot[c] = d[c];
-                        }
-                        if (++spa103_render.height51BedPos >= lat)
-                            spa103_render.height51BedPos = 0u;
-                        if (spa103_render.height51BedFill < lat)
-                            spa103_render.height51BedFill++;
-                        if (spa103_render.height51BedActive) {
-                            if (spa103_render.height51BedFadePos >= SPA_HEIGHT51_FADE_FRAMES) {
-                                for (c = 0; c < SPA_PCM_5_1_CHANNELS; c++) d[c] = delayed[c];
-                            } else {
-                                float a = (float)(spa103_render.height51BedFadePos + 1u) * fadeStep;
-                                float b = 1.0f - a;
-                                for (c = 0; c < SPA_PCM_5_1_CHANNELS; c++)
-                                    d[c] = d[c] * b + delayed[c] * a;
-                                spa103_render.height51BedFadePos++;
-                            }
-                        }
-                    }
-
-                    if (runScene) {
-                        if (!spa103_render.height51Live) {
-                            spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, SPA_UPMIX_LEVEL_NORMAL);
-                            spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, 1);
-                            (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
-                            spa103_render.height51Live = 1;
-                            spa103_render.height51Mix = 0.0f;
-                        }
-                        spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, SPA_UPMIX_LEVEL_NORMAL);
-                        spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, 1);
-                        if (spa_stereo_upmix_process_gain_f32(&spa103_render.stereoUpmix,
-                                                              feed51, run, height8, run,
-                                                              gain) == SPA_STEREO_UPMIX_OK) {
-                            for (f = 0; f < run; f++) {
-                                if (wantHeight51) {
-                                    spa103_render.height51Mix += fadeStep;
-                                    if (spa103_render.height51Mix > 1.0f)
-                                        spa103_render.height51Mix = 1.0f;
-                                } else {
-                                    spa103_render.height51Mix -= fadeStep;
-                                    if (spa103_render.height51Mix < 0.0f)
-                                        spa103_render.height51Mix = 0.0f;
-                                }
-                                renderedF32[f * out + 6] =
-                                    height8[f * SPA_PCM_5_1_2_CHANNELS + 6] * spa103_render.height51Mix;
-                                renderedF32[f * out + 7] =
-                                    height8[f * SPA_PCM_5_1_2_CHANNELS + 7] * spa103_render.height51Mix;
-                            }
-                        }
-                        if (!wantHeight51 && spa103_render.height51Mix <= 0.0f) {
-                            (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
-                            spa103_render.height51Live = 0;
-                            spa103_render.height51Mix = 0.0f;
-                        }
-                    }
-                } else {
-                    spa103_height51_reset_locked(1);
-                }
+                    spa103_reorder_5_1_f32(src, directIn, out, run);
+                curLane = (uint8_t)(canHeight51 ? SPA_DELAY_LANE_DIRECT_NH : SPA_DELAY_LANE_DIRECT_51);
+                if (canHeight51) nhSrc = directIn;
             } else if (action == SPA_DECODED_PCM_ACTION_STEREO_UPMIX) {
-                /* MainLoudnessParameters is a programme gain, not an upmix
-                 * input feature: the engine and the mask net see unscaled
-                 * `src`, and the upmix applies `gain` before its cabin guard
-                 * so a positive AAC gain (+1..+6 dB) cannot push the rendered
-                 * frame past the guard. */
-                static float upmix6[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_CHANNELS];
-                const float *gain = spa_soundcheck_take_gains(
-                    &spa103_render.soundCheck, spa103_render.soundCheckGain,
-                    run);
-                const unsigned upCh = spa103_render.stereoUpmix.config.output_channels;
-                const int direct = (upCh == out);
-                float *upDst = direct ? renderedF32 : upmix6;
-
                 spa103_report_format_locked(SPA_BUS_FMT_2_0);
-                soundCheckApplied = 1;
-                spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, curUpmixLevel);
-                spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, curHeight20);
-                rc = (direct || upCh == SPA_PCM_5_1_CHANNELS)
-                    ? spa_stereo_upmix_process_gain_f32(&spa103_render.stereoUpmix,
-                                                        src, run, upDst, run,
-                                                        gain)
-                    : SPA_STEREO_UPMIX_ERROR_CONFIG;
-                spa103_render.upmixLive = 1;
-                spa103_render.upmixLastGain = gain ? gain[run - 1] : 1.0f;
-                if (rc != SPA_STEREO_UPMIX_OK) {
-                    spa103_render.upmixFailed++;
-                    if (spa103_render.upmixFailed == 1)
-                        LOG_ERROR(LOG_MODULE,
-                                  "buffer103: stereo upmix failed status=%d; "
-                                  "falling back to exact L/R widening",
-                                  rc);
-                    spa103_widen_f32(src, dch, renderedF32, out, run);
-                    spa_soundcheck_scale_f32(renderedF32, run, out, gain);
-                } else if (!direct) {
-                    spa103_widen_f32(upmix6, upCh, renderedF32, out, run);
-                }
+                spa103_widen_f32(src, dch, directIn, out, run);
+                curLane = (uint8_t)SPA_DELAY_LANE_UPMIX;
+                upmixSrc = src;
             } else if (dch < out) {
-                spa103_height51_reset_locked(1);
                 spa103_report_format_locked(dch >= SPA_PCM_5_1_CHANNELS ? SPA_BUS_FMT_5_1 : SPA_BUS_FMT_2_0);
-                spa103_widen_f32(src, dch, renderedF32, out, run);
+                spa103_widen_f32(src, dch, directIn, out, run);
+                curLane = (uint8_t)(dch >= SPA_PCM_5_1_CHANNELS ? SPA_DELAY_LANE_DIRECT_51 : SPA_DELAY_LANE_DIRECT);
             } else if (spa103_render.decodedPcmKind ==
                            SPA_DECODED_PCM_APAC_5_1_2 &&
                        spa103_render.formatIndex == SPA_APAC_48K_5_1_2 &&
                        dch == SPA_PCM_5_1_2_CHANNELS &&
                        out == SPA_PCM_5_1_CHANNELS) {
-                /* The legacy experimental SETUP=66 path may still keep a
-                 * six-wide output ring. Passthrough cannot fit that ring, so
-                 * its configured fallback is the explicit height drop. The
-                 * decoder's native PCM8 order remains unmeasured; never enter
-                 * this branch from a stale 65/23 SETUP hint. */
-                spa103_height51_reset_locked(1);
                 spa103_report_format_locked(SPA_BUS_FMT_5_1);
                 if (spa103_render.atmosMode == SPA_ATMOS_DOWNMIX)
-                    spa_downmix_5_1_2_f32(src, run, renderedF32);
+                    spa_downmix_5_1_2_f32(src, run, directIn);
                 else
-                    spa_drop_5_1_2_f32(src, run, renderedF32);
+                    spa_drop_5_1_2_f32(src, run, directIn);
+                curLane = (uint8_t)SPA_DELAY_LANE_DIRECT_51;
             } else if (dch == out) {
-                spa103_height51_reset_locked(1);
+                const int isAtmos512 =
+                    (out == SPA_PCM_5_1_2_CHANNELS &&
+                     spa103_render.decodedPcmKind == SPA_DECODED_PCM_APAC_5_1_2);
                 spa103_report_format_locked(out == SPA_PCM_5_1_2_CHANNELS ? SPA_BUS_FMT_5_1_2 : SPA_BUS_FMT_5_1);
-                memcpy(renderedF32, src,
-                       run * out * sizeof(*renderedF32));
-                if (out == SPA_PCM_5_1_2_CHANNELS &&
-                    spa103_render.decodedPcmKind == SPA_DECODED_PCM_APAC_5_1_2 &&
-                    spa103_render.heightBassMgmtEnabled) {
-                    spa_height_bass_mgmt_5_1_2_f32(&spa103_render.heightBassMgmt,
-                                                   renderedF32, run);
-                    spa103_render.heightBassMgmtLive = 1;
-                    ranHeightBassMgmt = 1;
+                memcpy(directIn, src, run * out * sizeof(*directIn));
+                if (isAtmos512) {
+                    const int busHbm = __atomic_load_n(&spa_height_bm_512, __ATOMIC_RELAXED);
+                    const int wantHbm = (busHbm >= 0) ? (busHbm != 0) : (spa103_render.heightBassMgmtEnabled != 0);
+                    const float targetMix = wantHbm ? 1.0f : 0.0f;
+                    if (!spa103_render.heightBassMgmtInit) {
+                        spa103_render.heightBassMgmtMix = targetMix;
+                        spa103_render.heightBassMgmtInit = 1;
+                    }
+                    if (spa103_render.heightBassMgmtMix == 1.0f && targetMix == 1.0f) {
+                        spa_height_bass_mgmt_5_1_2_f32(&spa103_render.heightBassMgmt,
+                                                       directIn, run);
+                        spa103_render.heightBassMgmtLive = 1;
+                        ranHeightBassMgmt = 1;
+                    } else if (spa103_render.heightBassMgmtMix > 0.0f || targetMix > 0.0f) {
+                        static float hbmWet[SPA_STEREO_UPMIX_MAX_FRAMES * SPA_PCM_5_1_2_CHANNELS];
+                        float mix = spa103_render.heightBassMgmtMix;
+                        memcpy(hbmWet, directIn, run * SPA_PCM_5_1_2_CHANNELS * sizeof(float));
+                        spa_height_bass_mgmt_5_1_2_f32(&spa103_render.heightBassMgmt,
+                                                       hbmWet, run);
+                        for (f = 0; f < run; f++) {
+                            float *d = directIn + f * SPA_PCM_5_1_2_CHANNELS;
+                            const float *w = hbmWet + f * SPA_PCM_5_1_2_CHANNELS;
+                            if (mix < targetMix) {
+                                mix += SPA_TRIM_STEP_PER_FRAME;
+                                if (mix > targetMix) mix = targetMix;
+                            } else if (mix > targetMix) {
+                                mix -= SPA_TRIM_STEP_PER_FRAME;
+                                if (mix < targetMix) mix = targetMix;
+                            }
+                            if (mix > 0.0f) {
+                                const float dry = 1.0f - mix;
+                                /* spa_height_bass_mgmt_5_1_2_f32 modifies L(0) and R(1) only. */
+                                d[0] = d[0] * dry + w[0] * mix;
+                                d[1] = d[1] * dry + w[1] * mix;
+                            }
+                        }
+                        spa103_render.heightBassMgmtMix = mix;
+                        if (mix > 0.0f || targetMix > 0.0f) {
+                            spa103_render.heightBassMgmtLive = 1;
+                            ranHeightBassMgmt = 1;
+                        }
+                    }
                 }
+                curLane = (uint8_t)(isAtmos512 ? SPA_DELAY_LANE_DIRECT_512 : SPA_DELAY_LANE_DIRECT_51);
             } else {
-                spa103_height51_reset_locked(1);
                 spa103_report_format_locked(SPA_BUS_FMT_2_0);
-                spa103_widen_f32(src, dch, renderedF32, out, run);
+                spa103_widen_f32(src, dch, directIn, out, run);
+                curLane = (uint8_t)SPA_DELAY_LANE_DIRECT;
+            }
+
+            /* 2. Advance the unified D-frame session clock (1-in, 1-out across ALL routes). */
+            spa103_clock_advance_locked(directIn, out, run, rawGain, curLane,
+                                        packetSequence, packetRTP, (uint32_t)at,
+                                        directOut, alignedGain,
+                                        outLane, outSeq, outRtp, outOffset,
+                                        outMediaValid, outPruned);
+
+            /* 3. Advance stereo upmix lane while active OR draining its outgoing D-frame tail. */
+            if (curLane == (uint8_t)SPA_DELAY_LANE_UPMIX || spa103_render.upmixTailRem > 0u) {
+                const unsigned upCh = spa103_render.stereoUpmix.config.output_channels;
+                const int directCh = (upCh == out);
+                float *upDst = directCh ? upmixOut : upmix6;
+                const float *feedSrc;
+                const float *feedGain;
+
+                if (curLane == (uint8_t)SPA_DELAY_LANE_UPMIX) {
+                    feedSrc = upmixSrc;
+                    feedGain = spa103_delay_stereo_gain_locked(rawGain, run, stereoGainBuf);
+                    spa103_render.upmixTailRem = D;
+                    spa103_render.upmixLive = 1;
+                } else {
+                    for (f = 0; f < run; f++) unityGain[f] = 1.0f;
+                    feedSrc = silenceStereo;
+                    /* Drain queued base gains out of stereoGainRing + look_gain_ring cleanly. */
+                    feedGain = spa103_delay_stereo_gain_locked(unityGain, run, stereoGainBuf);
+                    if (spa103_render.upmixTailRem > (uint32_t)run) {
+                        spa103_render.upmixTailRem -= (uint32_t)run;
+                    } else {
+                        spa103_render.upmixTailRem = 0u;
+                        spa103_render.upmixLive = 0;
+                        resetUpmixAfter = 1;
+                    }
+                }
+                spa_stereo_upmix_set_level(&spa103_render.stereoUpmix, curUpmixLevel);
+                spa_stereo_upmix_set_height_enabled(&spa103_render.stereoUpmix, curHeight20);
+                rc = (directCh || upCh == SPA_PCM_5_1_CHANNELS)
+                    ? spa_stereo_upmix_process_gain_f32(&spa103_render.stereoUpmix,
+                                                        feedSrc, run, upDst, run,
+                                                        feedGain)
+                    : SPA_STEREO_UPMIX_ERROR_CONFIG;
+                if (rc == SPA_STEREO_UPMIX_OK) {
+                    if (!directCh)
+                        spa103_widen_f32(upmix6, upCh, upmixOut, out, run);
+                    upmixOk = 1;
+                } else {
+                    spa103_render.upmixFailed++;
+                    if (spa103_render.upmixFailed == 1)
+                        LOG_ERROR(LOG_MODULE,
+                                  "buffer103: stereo upmix failed status=%d; "
+                                  "falling back to D-aligned dry widening",
+                                  rc);
+                    upmixOk = 0;
+                }
+            }
+
+            /* 4. Advance dedicated 4ch native height kernel while active OR draining its tail. */
+            if (curLane == (uint8_t)SPA_DELAY_LANE_DIRECT_NH || spa103_render.nativeHeightTailRem > 0u) {
+                const float *feedBed;
+                if (curLane == (uint8_t)SPA_DELAY_LANE_DIRECT_NH) {
+                    feedBed = nhSrc;
+                    spa103_render.nativeHeightTailRem = D;
+                } else {
+                    feedBed = silenceBed;
+                    if (spa103_render.nativeHeightTailRem > (uint32_t)run) {
+                        spa103_render.nativeHeightTailRem -= (uint32_t)run;
+                    } else {
+                        spa103_render.nativeHeightTailRem = 0u;
+                        resetNhAfter = 1;
+                    }
+                }
+                spa_native_height_process_f32(&spa103_render.nativeHeight,
+                                              feedBed, out, run, alignedGain,
+                                              curHeight51 != 0, nhOut);
+            }
+
+            /* 5. Assemble each emitted frame [n - D] from the lane that owns its timestamp. */
+            for (f = 0; f < run; f++) {
+                float *dst = renderedF32 + f * out;
+                unsigned c;
+                if (outPruned[f] || outLane[f] == (uint8_t)SPA_DELAY_LANE_NONE) {
+                    for (c = 0; c < out; c++) dst[c] = 0.0f;
+                } else if (outLane[f] == (uint8_t)SPA_DELAY_LANE_UPMIX && upmixOk) {
+                    memcpy(dst, upmixOut + f * out, out * sizeof(float));
+                } else if (outLane[f] == (uint8_t)SPA_DELAY_LANE_DIRECT_NH &&
+                           out == SPA_PCM_5_1_2_CHANNELS) {
+                    memcpy(dst, directOut + f * out, SPA_PCM_5_1_CHANNELS * sizeof(float));
+                    dst[6] = nhOut[f * SPA_PCM_5_1_2_CHANNELS + 6];
+                    dst[7] = nhOut[f * SPA_PCM_5_1_2_CHANNELS + 7];
+                } else {
+                    memcpy(dst, directOut + f * out, out * sizeof(float));
+                }
+            }
+
+            if (resetUpmixAfter) {
+                (void)spa_stereo_upmix_reset(&spa103_render.stereoUpmix);
+                spa103_stereo_gain_reset_locked();
+            }
+            if (resetNhAfter) {
+                spa_native_height_reset(&spa103_render.nativeHeight);
             }
 
             if (!ranHeightBassMgmt && spa103_render.heightBassMgmtLive) {
                 spa_height_bass_mgmt_reset(&spa103_render.heightBassMgmt);
                 spa103_render.heightBassMgmtLive = 0;
+                if (spa103_render.decodedPcmKind != SPA_DECODED_PCM_APAC_5_1_2) {
+                    spa103_render.heightBassMgmtInit = 0;
+                    spa103_render.heightBassMgmtMix = 0.0f;
+                }
             }
 
-            if (!soundCheckApplied)
-                spa_soundcheck_apply_f32(&spa103_render.soundCheck, renderedF32,
-                                         run, out);
+            /* 5b. Apply per-profile trims and optional discrete centre feed. */
+            if (out >= SPA_PCM_5_1_CHANNELS) {
+                const float gC20  = (curUpmixLevel == SPA_UPMIX_LEVEL_OFF)
+                    ? 1.0f : spa_trim_db_to_gain(__atomic_load_n(&spa_trim_c_20, __ATOMIC_RELAXED));
+                const float gR20  = (curUpmixLevel == SPA_UPMIX_LEVEL_OFF)
+                    ? 1.0f : spa_trim_db_to_gain(__atomic_load_n(&spa_trim_r_20, __ATOMIC_RELAXED));
+                const int clean512 = out == SPA_PCM_5_1_2_CHANNELS &&
+                    spa103_render.stereoUpmix.config.profile == SPA_UPMIX_PROFILE_CLEAR_512;
+                const int feed51 = clean512 && __atomic_load_n(&spa_centre_mgmt_51, __ATOMIC_RELAXED);
+                const int feed512 = clean512 && __atomic_load_n(&spa_centre_mgmt_512, __ATOMIC_RELAXED);
+                const float gC51  = spa_trim_db_to_gain(__atomic_load_n(&spa_trim_c_51, __ATOMIC_RELAXED));
+                const float gR51  = spa_trim_db_to_gain(__atomic_load_n(&spa_trim_r_51, __ATOMIC_RELAXED));
+                const float gC512 = spa_trim_db_to_gain(__atomic_load_n(&spa_trim_c_512, __ATOMIC_RELAXED));
+                const float gR512 = spa_trim_db_to_gain(__atomic_load_n(&spa_trim_r_512, __ATOMIC_RELAXED));
+                float curC = spa103_render.trimCGain;
+                float curR = spa103_render.trimRGain;
+                if (clean512 || curC != 1.0f || curR != 1.0f ||
+                    gC20 != 1.0f || gR20 != 1.0f ||
+                    gC51 != 1.0f || gR51 != 1.0f ||
+                    gC512 != 1.0f || gR512 != 1.0f) {
+                    for (f = 0; f < run; f++) {
+                        float tC = 1.0f, tR = 1.0f;
+                        const uint8_t lane = outPruned[f] ? (uint8_t)SPA_DELAY_LANE_NONE : outLane[f];
+                        if (lane == (uint8_t)SPA_DELAY_LANE_UPMIX) {
+                            tC = gC20; tR = gR20;
+                        } else if (lane == (uint8_t)SPA_DELAY_LANE_DIRECT_51 ||
+                                   lane == (uint8_t)SPA_DELAY_LANE_DIRECT_NH) {
+                            tC = gC51; tR = gR51;
+                        } else if (lane == (uint8_t)SPA_DELAY_LANE_DIRECT_512) {
+                            tC = gC512; tR = gR512;
+                        }
+                        if (curC < tC) {
+                            curC += SPA_TRIM_STEP_PER_FRAME;
+                            if (curC > tC) curC = tC;
+                        } else if (curC > tC) {
+                            curC -= SPA_TRIM_STEP_PER_FRAME;
+                            if (curC < tC) curC = tC;
+                        }
+                        if (curR < tR) {
+                            curR += SPA_TRIM_STEP_PER_FRAME;
+                            if (curR > tR) curR = tR;
+                        } else if (curR > tR) {
+                            curR -= SPA_TRIM_STEP_PER_FRAME;
+                            if (curR < tR) curR = tR;
+                        }
+                        if (curC != 1.0f || curR != 1.0f) {
+                            float *dst = renderedF32 + f * out;
+                            dst[2] *= curC;
+                            dst[4] *= curR;
+                            dst[5] *= curR;
+                        }
+                        if (clean512)
+                            spa103_centre_feed(&spa103_render, renderedF32 + f * out,
+                                               lane, feed51, feed512, curC);
+                    }
+                    spa103_render.trimCGain = curC;
+                    spa103_render.trimRGain = curR;
+                }
+            }
+
             spa_soundcheck_limit_f32(&spa103_render.soundCheck, renderedF32,
                                      run, out);
             spa103_quantize_f32_to_s32_locked(renderedF32, rendered, out, run);
-            spa103_pcm_stats_locked(rendered, run);
-            spa103_ring_push_locked(rendered, run, packetSequence, packetRTP);
-            spa103_render.framesIn += run;
+            spa103_ring_push_tagged_locked(rendered, outSeq, outRtp, outOffset,
+                                           outMediaValid, outPruned, run);
             at += run;
         }
     }
+    /* Update apapSeed while spa103_render.lock is continuously held past the
+     * flushEpoch re-check and decode/push so rejected/retried packets never
+     * touch it and a concurrent prefixReset flush cannot interleave before push. */
+    if (isApap) {
+        int32_t apapScale = spa103_apap_media_scale(packet);
+        if (apapScale > 0) {
+            spa103_render.apapSeed.valid = 1;
+            spa103_render.apapSeed.rtpTime = (int64_t)packetRTP;
+            spa103_render.apapSeed.mediaTimeValue = spa103_apap_media_value(packet);
+            spa103_render.apapSeed.mediaTimeScale = (int64_t)apapScale;
+            spa103_render.apapSeedSeq = packetSequence & UINT32_C(0x00ffffff);
+            spa103_render.apapSeedPruned = 0;
+        }
+    }
     pthread_mutex_unlock(&spa103_render.lock);
+    spa103_trace_sequence_gap(gapExpected, packetSequence, gapCount);
     return SPA103_RENDER_FRAME_CONSUMED;
+}
+
+static int spa103_render_frame(const uint8_t *packet, size_t length)
+{
+    return spa103_render_frame_ex(packet, length, 0, 0, 0u);
 }
 
 /* Validate/authenticate while rate=0, then retain the complete encrypted
@@ -4315,8 +5246,10 @@ static int spa103_render_frame(const uint8_t *packet, size_t length)
  * raw packet is the durable queue object and carries no pointers into a
  * temporary plaintext buffer.  Paused/cold media pays that cost; steady
  * rate=1 playback keeps the direct single-auth path. */
-static int spa103_queue_frame(const uint8_t *packet, size_t length,
-                              uint8_t *plaintext, size_t plaintextCapacity)
+static int spa103_queue_frame_since(const uint8_t *packet, size_t length,
+                                    uint8_t *plaintext, size_t plaintextCapacity,
+                                    int haveStartEpoch, uint32_t startEpoch,
+                                    int *droppedByFlushOut)
 {
     uint8_t key[SPA_APAP_KEY_SIZE];
     spa_apap_extension_t ext;
@@ -4326,9 +5259,14 @@ static int spa103_queue_frame(const uint8_t *packet, size_t length,
     uint64_t anomalyCount = 0, discarded = 0;
     int openStage = 0, isApap = 1, result, crossed = 0;
 
+    if (droppedByFlushOut) *droppedByFlushOut = 0;
     if (!packet || !length || !plaintext) return 0;
     pthread_mutex_lock(&spa103_render.lock);
     isApap = spa103_render.packetFormatAPAP;
+    if (!haveStartEpoch) {
+        startEpoch = spa103_render.lifecycle.flush_epoch;
+        haveStartEpoch = 1;
+    }
     pthread_mutex_unlock(&spa103_render.lock);
     pthread_mutex_lock(&spa103_lock);
     memcpy(key, spa103_receiver.shk, sizeof(key));
@@ -4352,9 +5290,23 @@ static int spa103_queue_frame(const uint8_t *packet, size_t length,
     sequence = spa103_packet_sequence(packet, isApap);
     rtp = spa103_packet_rtp(packet, isApap);
     pthread_mutex_lock(&spa103_render.lock);
-    result = spa_apap_lifecycle_enqueue(&spa103_render.lifecycle,
-                                        packet, length, sequence, rtp,
-                                        &crossed);
+    if (haveStartEpoch &&
+        spa103_render.lifecycle.flush_epoch != startEpoch &&
+        spa_apap_lifecycle_matched_since(&spa103_render.lifecycle, startEpoch,
+                                         sequence, rtp)) {
+        int obsDrop = spa_apap_lifecycle_observe(&spa103_render.lifecycle,
+                                                 sequence, rtp, &crossed);
+        if (!obsDrop)
+            spa_apap_lifecycle_note_drop(&spa103_render.lifecycle);
+        spa103_invalidate_extension_meta_locked();
+        result = SPA_APAP_ENQUEUE_DROPPED_FLUSH;
+    } else {
+        result = spa_apap_lifecycle_enqueue(&spa103_render.lifecycle,
+                                            packet, length, sequence, rtp,
+                                            &crossed);
+        if (result == SPA_APAP_ENQUEUE_DROPPED_FLUSH)
+            spa103_invalidate_extension_meta_locked();
+    }
     discarded = spa103_render.lifecycle.current_flush_dropped;
     pthread_mutex_unlock(&spa103_render.lock);
 
@@ -4368,7 +5320,10 @@ static int spa103_queue_frame(const uint8_t *packet, size_t length,
                     (unsigned)sequence, (unsigned)rtp,
                     (unsigned long long)discarded);
     }
-    if (result == SPA_APAP_ENQUEUE_DROPPED_FLUSH) return 1;
+    if (result == SPA_APAP_ENQUEUE_DROPPED_FLUSH) {
+        if (droppedByFlushOut) *droppedByFlushOut = 1;
+        return 1;
+    }
     if (result == SPA_APAP_ENQUEUE_FULL || result == SPA_APAP_ENQUEUE_NO_MEMORY) {
         LOG_ERROR(LOG_MODULE,
                   "buffer103: compressed queue rejected authenticated seq=%u "
@@ -4379,18 +5334,6 @@ static int spa103_queue_frame(const uint8_t *packet, size_t length,
         return -1;
     }
     return 1;
-}
-
-static int spa103_render_should_queue(void)
-{
-    int queue;
-
-    pthread_mutex_lock(&spa103_render.lock);
-    queue = !spa_apap_lifecycle_playing(&spa103_render.lifecycle) ||
-            spa103_render.lifecycle.queued_packets != 0 ||
-            spa103_render.lifecycle.inflight != 0;
-    pthread_mutex_unlock(&spa103_render.lock);
-    return queue;
 }
 
 static int spa103_render_queue_state(int *playing, size_t *queuedPackets,
@@ -4434,7 +5377,7 @@ static int spa103_render_drain_one_queued(void)
     pthread_mutex_unlock(&spa103_render.lock);
     if (!packet) return 0;
 
-    result = spa103_render_frame(packet, length);
+    result = spa103_render_frame_ex(packet, length, 1, 0, 0u);
     pthread_mutex_lock(&spa103_render.lock);
     spa_apap_lifecycle_finish(&spa103_render.lifecycle,
                               result == SPA103_RENDER_FRAME_RETRY);
@@ -4444,39 +5387,31 @@ static int spa103_render_drain_one_queued(void)
 
 static int spa103_receive_frame(const uint8_t *packet, size_t length,
                                 uint8_t *queuePlaintext,
-                                size_t queuePlaintextCapacity)
+                                size_t queuePlaintextCapacity,
+                                int *droppedByFlushOut)
 {
-    int result;
+    int shouldQueue, result;
+    uint32_t startEpoch;
 
-    if (spa103_render_should_queue())
-        return spa103_queue_frame(packet, length, queuePlaintext,
-                                  queuePlaintextCapacity);
-    result = spa103_render_frame(packet, length);
-    if (result == SPA103_RENDER_FRAME_RETRY)
-        return spa103_queue_frame(packet, length, queuePlaintext,
-                                  queuePlaintextCapacity);
-    return 1;
-}
-
-/* 1 while the producer should pace itself: nothing is draining the ring, or it is already at its
- * decode target (high water once primed; primeTarget while priming).  When decoding is off this is
- * always true, which reproduces the capture-only build's unconditional one-packet-per-frame-period
- * sleep exactly. */
-static int spa103_render_backpressure(void)
-{
-    size_t primeTarget;
-    int paced;
-
+    if (droppedByFlushOut) *droppedByFlushOut = 0;
     pthread_mutex_lock(&spa103_render.lock);
-    primeTarget = spa103_render.primeTargetFrames;
-    if (!primeTarget) primeTarget = spa103_prime_frames();
-    paced = spa103_render.state != SPA_103_RENDER_RUNNING ||
-            !spa_apap_lifecycle_playing(&spa103_render.lifecycle) ||
-            !spa_pcm_queue_should_decode(spa103_render.fill,
-                                         spa103_high_frames(), primeTarget,
-                                         spa103_render.primed);
+    startEpoch = spa103_render.lifecycle.flush_epoch;
+    shouldQueue = !spa_apap_lifecycle_playing(&spa103_render.lifecycle) ||
+                  spa103_render.lifecycle.queued_packets != 0 ||
+                  spa103_render.lifecycle.inflight != 0;
     pthread_mutex_unlock(&spa103_render.lock);
-    return paced;
+    if (shouldQueue)
+        return spa103_queue_frame_since(packet, length, queuePlaintext,
+                                        queuePlaintextCapacity, 1, startEpoch,
+                                        droppedByFlushOut);
+    result = spa103_render_frame_ex(packet, length, 0, 1, startEpoch);
+    if (result == SPA103_RENDER_FRAME_RETRY)
+        return spa103_queue_frame_since(packet, length, queuePlaintext,
+                                        queuePlaintextCapacity, 1, startEpoch,
+                                        droppedByFlushOut);
+    if (result == SPA103_RENDER_FRAME_DROPPED_FLUSH && droppedByFlushOut)
+        *droppedByFlushOut = 1;
+    return 1;
 }
 
 /* Caller holds spa103_render.lock.  The cold start and an explicit seek/item
@@ -4490,6 +5425,45 @@ static void spa103_render_maybe_prime_locked(void)
     if (!spa103_render.primed &&
         spa_pcm_prime_ready(spa103_render.fill, target))
         spa103_render.primed = 1;
+}
+
+/* 1 while the non-detached receiver may read another APAP packet from TCP.
+ * When actively decoding into the PCM ring (state == RUNNING && playing), stop
+ * reading at the same high-water / prime ceiling as detached playback so stock
+ * QSA backpressures TCP instead of decoding ahead into a full ring (which
+ * overwrote head whenever a bounded FLUSHBUFFERED kept flush_pending==1 or QSA
+ * paused/preempted). */
+static int spa103_render_stock_should_read(void)
+{
+    size_t primeTarget;
+    int shouldRead;
+
+    pthread_mutex_lock(&spa103_render.lock);
+    spa103_render_maybe_prime_locked();
+    primeTarget = spa103_render.primeTargetFrames;
+    if (!primeTarget) primeTarget = spa103_prime_frames();
+    shouldRead = spa_pcm_stock_should_read_source(
+        spa103_render.state == SPA_103_RENDER_RUNNING,
+        spa_apap_lifecycle_playing(&spa103_render.lifecycle),
+        spa103_render.fill, spa103_high_frames(), primeTarget,
+        spa103_render.primed);
+    pthread_mutex_unlock(&spa103_render.lock);
+    return shouldRead;
+}
+
+/* 1 while the non-detached receiver is NOT gated by the decoded ring high-water
+ * mark (paused compressed-queue ingestion or non-running capture/probe/waiting)
+ * and therefore needs fallback per-packet sleep pacing unless this specific
+ * record was dropped by FLUSHBUFFERED. */
+static int spa103_render_fallback_pace(void)
+{
+    int pace;
+
+    pthread_mutex_lock(&spa103_render.lock);
+    pace = spa103_render.state != SPA_103_RENDER_RUNNING ||
+           !spa_apap_lifecycle_playing(&spa103_render.lifecycle);
+    pthread_mutex_unlock(&spa103_render.lock);
+    return pace;
 }
 
 /* The type-103 SETUP stream descriptor's `shk`: 32 raw bytes of CFData, the ChaCha20-Poly1305
@@ -4525,7 +5499,7 @@ int spa_buffered_pcm6_active(void)
 int spa_buffered_pcm_active(void)
 {
     int active;
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     active = spa103_render.state == SPA_103_RENDER_RUNNING && spa103_render.ring != 0;
     pthread_mutex_unlock(&spa103_render.lock);
     return active;
@@ -4535,7 +5509,7 @@ unsigned spa_buffered_pcm_channels(void)
 {
     unsigned channels = 0;
 
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     if (spa103_render.state == SPA_103_RENDER_RUNNING && spa103_render.ring)
         channels = spa103_render.outputChannels;
     pthread_mutex_unlock(&spa103_render.lock);
@@ -4546,7 +5520,7 @@ static unsigned spa_buffered_pcm_playing_channels(void)
 {
     unsigned channels = 0;
 
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     if (spa103_render.state == SPA_103_RENDER_RUNNING &&
         spa_apap_lifecycle_playing(&spa103_render.lifecycle) &&
         spa103_render.ring)
@@ -4561,13 +5535,15 @@ size_t spa_buffered_pcm_peek(int32_t *out, size_t frames, unsigned channels)
     size_t take = 0;
 
     if (!out || !frames) return 0;
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     /* Returning 0 here is deliberate: the sink then expands the phone's own
      * realtime stereo for this fragment, which is real audio.  Padding silence
      * instead is what made the gap audible. */
     spa103_render_maybe_prime_locked();
     if (spa103_render.state == SPA_103_RENDER_RUNNING &&
         spa_apap_lifecycle_playing(&spa103_render.lifecycle) &&
+        !(spa103_render.qsaCutPendingCount &&
+          spa103_render.qsaCutPendingGen == spa103_render.generation) &&
         spa103_render.primed && spa103_render.ring &&
         channels == spa103_render.outputChannels) {
         /* QSA consumes one indivisible period.  Leaving a 1024/768 cadence
@@ -4633,21 +5609,40 @@ size_t spa_buffered_pcm_commit(size_t accepted_frames, unsigned channels)
                 }
             }
             if (committed > 0 && spa103_render.ringRTP && cap > 0) {
+                uint64_t nowNs = spa_monotonic_ns();
                 size_t j;
+                spa103_qsa_spans_age_locked(nowNs);
                 for (j = 0; j < committed; j++) {
-                    uint32_t rtp = spa103_render.ringRTP[(oldHead + j) % cap];
-                    if (!spa103_render.haveCommittedRTP ||
-                        rtp != spa103_render.currentPacketRTP) {
+                    size_t idx = (oldHead + j) % cap;
+                    uint32_t rtp;
+                    uint32_t sampleRTP = 0;
+                    if (spa103_render.ringMediaValid && !spa103_render.ringMediaValid[idx]) {
+                        spa103_qsa_spans_push_locked(1u, 0u, 0u);
+                        continue;
+                    }
+                    rtp = spa103_render.ringRTP[idx];
+                    if (spa103_render.ringSampleOffset) {
+                        uint32_t off = spa103_render.ringSampleOffset[idx];
+                        sampleRTP = rtp + off;
                         spa103_render.currentPacketRTP = rtp;
-                        spa103_render.inPacketOffset = 0;
+                        spa103_render.inPacketOffset = off;
+                        spa103_render.lastCommittedRTP = sampleRTP + 1u;
                         spa103_render.haveCommittedRTP = 1;
                     } else {
-                        spa103_render.inPacketOffset++;
+                        if (!spa103_render.haveCommittedRTP ||
+                            rtp != spa103_render.currentPacketRTP) {
+                            spa103_render.currentPacketRTP = rtp;
+                            spa103_render.inPacketOffset = 0;
+                            spa103_render.haveCommittedRTP = 1;
+                        } else {
+                            spa103_render.inPacketOffset++;
+                        }
+                        sampleRTP = spa103_render.currentPacketRTP + spa103_render.inPacketOffset;
+                        spa103_render.lastCommittedRTP = sampleRTP + 1u;
                     }
+                    spa103_qsa_spans_push_locked(1u, sampleRTP, 1u);
                 }
-                spa103_render.lastCommittedRTP =
-                    spa103_render.currentPacketRTP + spa103_render.inPacketOffset + 1u;
-                spa103_render.lastCommitNs = spa_monotonic_ns();
+                spa103_render.lastCommitNs = nowNs;
                 spa103_render.qsaDrained = 0;
             }
             spa103_render.framesOut += committed;
@@ -4730,6 +5725,7 @@ typedef int (*spa_snd_close_t)(snd_pcm_t *);
 typedef unsigned int (*spa_snd_disable_t)(snd_pcm_t *, unsigned int);
 typedef void (*spa_dio_audio_type_callback_t)(int, void *);
 typedef void (*spa_dio_audio_torn_down_callback_t)(void *);
+typedef int (*spa_dio_audio_ack_callback_t)(int, void *);
 
 /* Exact exported stock callbacks recovered from dio_manager MU1316.
  * AudioStreamPrepare invokes s_audioTypeCallback(kAudioTypeMedia, context)
@@ -4762,6 +5758,7 @@ typedef struct {
     snd_pcm_t *handle;
     snd_pcm_t *ann3Handle;          /* ann3_dio_ann (48 kHz mono nav prompts) */
     snd_pcm_t *ann4Handle;          /* ann4_dio_voice (24 kHz mono Siri/spokenAudio) */
+    snd_pcm_t *tel2Handle;          /* tel2_dio_phone playback (telephony) */
     snd_pcm_t *mic2Handle;          /* mic2_dio capture (speech/telephony) */
     int writeFd;
     enum { SPA_PCM_PARAMS_UNKNOWN, SPA_PCM_PARAMS_CONFIGURING,
@@ -4775,6 +5772,7 @@ typedef struct {
     int closeFlushSuppressed;       /* stock flush was deferred until close decides ownership */
     int closeFlushChannel;
     int detachedNeedsPrepare;       /* a successful flush still needs a successful prepare */
+    int bufferedNeedsDiscard;       /* a skipped/failed QSA discard still owes a drain before media */
     int reclaimStage;               /* same live handle is moving back to stock type-100 */
     int stockMediaStopDiscardDepth; /* active AudioStreamStop(media, drain=0) fast-discards QSA */
     int32_t *scratch;
@@ -4863,6 +5861,17 @@ static void spa_pcm_expand_fallback(const int16_t *input, size_t frames,
  * consumed by the next realtime period on stock's audio thread, which is the
  * only thread allowed to touch spa_rt_upmix.upmix. */
 static volatile uint32_t spa_rt_upmix_track_change;
+
+/* Wireless MainHigh (102) becomes main 100, audioType Media, for both
+ * music and voice notes. iAP2 PlaybackAttributes.Status (1/0) is separate
+ * from that route and from the last known player bundle. */
+enum { SPA_NP_UNKNOWN = -1, SPA_NP_PLAYING = 1, SPA_NP_SEEK_BACKWARD = 4 };
+static int spa_rt_playback_status = SPA_NP_UNKNOWN;
+
+static void spa_rt_clear_playback(void)
+{
+    __atomic_store_n(&spa_rt_playback_status, SPA_NP_UNKNOWN, __ATOMIC_RELEASE);
+}
 /* One bucket per millisecond of upmix time; the last one is "8 ms or more". */
 #define SPA_RT_UPMIX_HISTOGRAM_BUCKETS 9u
 static struct {
@@ -4870,7 +5879,8 @@ static struct {
     struct spa_scene_mask_worker sceneMaskWorker;   /* SCENE: the net's thread, same lifetime as worker */
     int sceneMaskWorkerStarted;
     int ready;               /* upmixer initialized for the current sink geometry */
-    int lastPeriodUpmixed;   /* reset the DSP after any non-upmixed period */
+    int lastPeriodUpmixed;   /* includes the aligned dry delay while gated */
+    int lastStereoMode;      /* emit diagnostics only on non-silent transitions */
     spa_rt_upmix_guard_t guard;
     uint64_t lastPeriodNs;   /* arrival of the previous realtime period */
     uint64_t periods, upmixedPeriods, resets;
@@ -4881,6 +5891,8 @@ static struct {
     uint64_t totalNs;
     uint32_t msHistogram[SPA_RT_UPMIX_HISTOGRAM_BUCKETS];
     spa_rt_dropout_t dropout;   /* late periods and silent periods, see rt_upmix_guard.h */
+    float trimCGain;
+    float trimRGain;
 } spa_rt_upmix;
 
 static void spa_rt_upmix_reset_locked(void)
@@ -4893,6 +5905,8 @@ static void spa_rt_upmix_reset_locked(void)
                                         __atomic_load_n(&spa_height_20, __ATOMIC_RELAXED));
     (void)spa_stereo_upmix_reset(&spa_rt_upmix.upmix);
     spa_rt_upmix.lastPeriodUpmixed = 0;
+    spa_rt_upmix.trimCGain = 1.0f;
+    spa_rt_upmix.trimRGain = 1.0f;
     spa_rt_upmix_guard_cold(&spa_rt_upmix.guard);
     spa_rt_upmix.resets++;
 }
@@ -4948,7 +5962,10 @@ static void spa_rt_upmix_start(snd_pcm_t *handle)
     spa_rt_upmix.ready = status == SPA_STEREO_UPMIX_OK &&
                          handle == spa_pcm_sink.handle && spa_pcm_sink.expandedParams;
     spa_rt_upmix.lastPeriodUpmixed = 0;
+    spa_rt_upmix.lastStereoMode = 0;
     spa_rt_upmix.lastPeriodNs = 0;
+    spa_rt_upmix.trimCGain = 1.0f;
+    spa_rt_upmix.trimRGain = 1.0f;
     spa_rt_upmix_guard_arm(&spa_rt_upmix.guard);
     pthread_mutex_unlock(&spa_pcm_sink.lock);
     LOG_WARN(LOG_MODULE,
@@ -5029,6 +6046,9 @@ static int spa_rt_upmix_period_locked(const int16_t *buffer, size_t frames,
 {
     int upmixed = 0;
     int allZero = 1;
+    const int status = __atomic_load_n(&spa_rt_playback_status, __ATOMIC_ACQUIRE);
+    const int mediaPlaying = sourceChannels >= SPA_PCM_5_1_CHANNELS ||
+                             status == SPA_NP_PLAYING;
 
     spa_rt_upmix.periods++;
     /* Realtime periods arrive every 16 ms while the phone is playing, so a long
@@ -5073,9 +6093,11 @@ static int spa_rt_upmix_period_locked(const int16_t *buffer, size_t frames,
                          spa_pcm_voice_ms_ago_locked(now));
         }
     }
-    /* Report active realtime stream format even when realtime upmix is off/disallowed
-     * (e.g., 5.1 realtime or disabled realtime upmix after an Atmos 103 track). */
-    if (!allZero) {
+    /* A stereo QSA handle alone is not evidence of music. Keep the last
+     * media profile during interruptions, including alerts using mpl5.
+     * Real music still reports its format with the user's UpMix set Off. */
+    if (!allZero && mediaPlaying && spa_media_route_has_media(&spa_pcm_sink.route) &&
+        !spa_media_route_nonmedia(&spa_pcm_sink.route)) {
         spa_audio_format_notify(sourceChannels >= SPA_PCM_5_1_2_CHANNELS ? SPA_BUS_FMT_5_1_2 :
                                 sourceChannels >= SPA_PCM_5_1_CHANNELS   ? SPA_BUS_FMT_5_1 :
                                                                            SPA_BUS_FMT_2_0);
@@ -5088,16 +6110,23 @@ static int spa_rt_upmix_period_locked(const int16_t *buffer, size_t frames,
         const int guardOff = spa_rt_upmix.guard.disabled;
 
         if (!spa_rt_upmix.lastPeriodUpmixed) spa_rt_upmix_reset_locked();
-        if (__sync_lock_test_and_set(&spa_rt_upmix_track_change, 0u))
+        if (mediaPlaying && __sync_lock_test_and_set(&spa_rt_upmix_track_change, 0u))
             (void)spa_stereo_upmix_scene_track_change(&spa_rt_upmix.upmix);
         /* A tripped guard is the renderer's own OFF level, not a jump to the
          * undelayed expansion: that jump skipped the 1024 frames still in the
          * FIFO (21 ms of music) and stepped every channel at once.  OFF fades
          * to the time-aligned dry signal over SPA_UPMIX_LEVEL_FADE_MS and then
          * costs no DSP at all, which is what the guard is for. */
-        spa_stereo_upmix_set_level(&spa_rt_upmix.upmix,
-                                   guardOff ? SPA_UPMIX_LEVEL_OFF :
-                                   __atomic_load_n(&spa_upmix_level, __ATOMIC_RELAXED));
+        const int effLevel = (guardOff || !mediaPlaying) ? SPA_UPMIX_LEVEL_OFF :
+            __atomic_load_n(&spa_upmix_level, __ATOMIC_RELAXED);
+        const float tC = (effLevel == SPA_UPMIX_LEVEL_OFF)
+            ? 1.0f : spa_trim_db_to_gain(__atomic_load_n(&spa_trim_c_20, __ATOMIC_RELAXED));
+        const float tR = (effLevel == SPA_UPMIX_LEVEL_OFF)
+            ? 1.0f : spa_trim_db_to_gain(__atomic_load_n(&spa_trim_r_20, __ATOMIC_RELAXED));
+        if (mediaPlaying)
+            spa_stereo_upmix_set_level(&spa_rt_upmix.upmix, effLevel);
+        else
+            spa_stereo_upmix_force_dry(&spa_rt_upmix.upmix);
         spa_stereo_upmix_set_height_enabled(&spa_rt_upmix.upmix,
                                             __atomic_load_n(&spa_height_20, __ATOMIC_RELAXED));
         upmixed = frames > 0;
@@ -5130,7 +6159,52 @@ static int spa_rt_upmix_period_locked(const int16_t *buffer, size_t frames,
             } else {
                 upmixed = 0;
             }
+            if (upmixed && outputChannels >= SPA_PCM_5_1_CHANNELS) {
+                float curC = spa_rt_upmix.trimCGain;
+                float curR = spa_rt_upmix.trimRGain;
+                if (curC != 1.0f || curR != 1.0f || tC != 1.0f || tR != 1.0f) {
+                    size_t f;
+                    for (f = 0; f < chunk; f++) {
+                        if (curC < tC) {
+                            curC += SPA_TRIM_STEP_PER_FRAME;
+                            if (curC > tC) curC = tC;
+                        } else if (curC > tC) {
+                            curC -= SPA_TRIM_STEP_PER_FRAME;
+                            if (curC < tC) curC = tC;
+                        }
+                        if (curR < tR) {
+                            curR += SPA_TRIM_STEP_PER_FRAME;
+                            if (curR > tR) curR = tR;
+                        } else if (curR > tR) {
+                            curR -= SPA_TRIM_STEP_PER_FRAME;
+                            if (curR < tR) curR = tR;
+                        }
+                        if (curC != 1.0f || curR != 1.0f) {
+                            int32_t *d = dst + f * outputChannels;
+                            d[2] = spa_scale_s32_sat(d[2], curC);
+                            d[4] = spa_scale_s32_sat(d[4], curR);
+                            d[5] = spa_scale_s32_sat(d[5], curR);
+                        }
+                    }
+                    spa_rt_upmix.trimCGain = curC;
+                    spa_rt_upmix.trimRGain = curR;
+                }
+            }
             done += chunk;
+        }
+        if (!allZero && upmixed) {
+            int mode = !mediaPlaying ? 1 : effLevel == SPA_UPMIX_LEVEL_OFF ? 2 : 3;
+            if (mode != spa_rt_upmix.lastStereoMode) {
+                spa_rt_upmix.lastStereoMode = mode;
+                LOG_INFO(LOG_MODULE, "audio realtime: status=%d path=%s", status,
+                         !mediaPlaying ? "dry" : mode == 2 ? "media-off" : "scene");
+            }
+        }
+        if (!mediaPlaying && upmixed) {
+            /* Only the dry delay ran. Keep it live across Play, without
+             * charging a synthesis period or changing the saved level. */
+            spa_rt_upmix.lastPeriodUpmixed = 1;
+            return 0;
         }
         elapsed = spa_monotonic_ns() - start;
         judgedNs = (frames > SPA_PCM_SINK_PERIOD_FRAMES)
@@ -5169,11 +6243,11 @@ static int spa_rt_upmix_period_locked(const int16_t *buffer, size_t frames,
  * callbacks. Only read the private object on the fingerprinted firmware above.
  * Do not classify by audioType alone: alternate 101 has its own independent
  * route. All main 100 purposes (including default/alert) have stock priority. */
-static int spa_stock_main_audio_type(const void *stream, int32_t *audioType)
+static int spa_read_main_stream_audio_type(const void *stream, int32_t *audioType)
 {
     const spa103_private_profile_t *profile;
     int32_t streamType;
-    if (!stream || (!spa_enabled() && !spa_audio_config()->buffered)) return 0;
+    if (!stream || !audioType) return 0;
     profile = spa103_private_profile();
     if (!profile) return 0;
     memcpy(&streamType, (const uint8_t *)stream + profile->audioStreamTypeOffset,
@@ -5182,6 +6256,12 @@ static int spa_stock_main_audio_type(const void *stream, int32_t *audioType)
     memcpy(audioType, (const uint8_t *)stream + profile->audioStreamAudioTypeOffset,
            sizeof(*audioType));
     return 1;
+}
+
+static int spa_stock_main_audio_type(const void *stream, int32_t *audioType)
+{
+    if (!spa_enabled() && !spa_audio_config()->buffered) return 0;
+    return spa_read_main_stream_audio_type(stream, audioType);
 }
 
 static int spa_stock_main_audio_begin(const void *stream, int32_t audioType,
@@ -5227,6 +6307,9 @@ static void spa_stock_main_audio_end(const void *stream, const char *phase)
     STATE_TRACE("AUDIO_ROUTE", "action=stock_end phase=%s stream=%p removed=%d blocked=%d",
                 phase, stream, removed, blocked);
     pthread_mutex_unlock(&spa_pcm_sink.routeLock);
+    if (removed > 0)
+        LOG_WARN(LOG_MODULE, "audio route: stock main end stream=%p phase=%s blocked=%d",
+                 stream, phase, blocked);
     (void)removed;
     (void)blocked;
     (void)phase;
@@ -5300,15 +6383,296 @@ static void spa_pcm_sink_discard_detached_on_non_ent(int32_t audioType)
     (void)tookMs;
 }
 
+/* ---- HMI audio-routing ACK synchronization ----------------------------------
+ * Stock dio_manager signals CDIOManager::m_audioAvailableAckEvent (osal::Event)
+ * on every DSI responseUpdateMainAudioType(dsiAudioType > 0) without matching
+ * the requested audioType, and osal::Event::wait's fast path (0x1764cc->0x17667c
+ * on MU1316) returns 1 without clearing the `signaled` byte if the event was
+ * already signaled while no thread was waiting.  Once cold_buffered or any fast
+ * HMI reply signals with waiters == 0, every later waitAudioAvailableAckEvent()
+ * returns in 0 ms before DEVA disconnects mpl5_dio_ent or routes mic2_dio /
+ * ann4_dio_voice.
+ *
+ * Fix: interpose AudioStreamSetAudioAvailabilityACKCallback and wait on a
+ * proper per-DSI-audioType monotonic sequence counter driven by Java's
+ * CMD_AUDIO_TYPE_ACK (emitted directly from responseUpdateMainAudioType).  If
+ * CarplayBus is not connected (or disconnects mid-wait), fall back cleanly to
+ * the original dio_manager callback. */
+#define SPA_HMI_ACK_MAX_TYPE 8
+#define SPA_HMI_ACK_SLOTS    64
+
+typedef struct {
+    void *stream;
+    spa_dio_audio_ack_callback_t origCb;
+    void *origCtx;
+    int pendingDsiType;
+    uint64_t expectedSeq;
+    uint64_t lastUsedSeq;
+    int preparing;
+    int stopped;
+} spa_hmi_ack_slot_t;
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int condInited;
+    int condMono;
+    int (*busReadyFn)(void);
+    uint64_t typeSeq[SPA_HMI_ACK_MAX_TYPE];
+    spa_hmi_ack_slot_t slots[SPA_HMI_ACK_SLOTS];
+    uint64_t useSeq;
+} spa_hmi_ack = {
+    .lock = PTHREAD_MUTEX_INITIALIZER
+};
+
+/* Exact AirPlay kAudioType -> DSI AUDIOTYPE mapping recovered from dio_manager
+ * MU1316 (0x158574..0x1585c4): ALERT(2)->1, MEDIA(1)->2, TELEPHONY(3)->3,
+ * SPEECH(4)->4, default->2. */
+static int spa_dio_airplay_to_dsi_audio_type(int32_t airplayType)
+{
+    switch (airplayType) {
+    case SPA_DIO_AUDIO_TYPE_ALERT:     return 1;
+    case SPA_DIO_AUDIO_TYPE_MEDIA:     return 2;
+    case SPA_DIO_AUDIO_TYPE_TELEPHONY: return 3;
+    case SPA_DIO_AUDIO_TYPE_SPEECH:    return 4;
+    default:                           return 2;
+    }
+}
+
+static void spa_hmi_ack_ensure_cond_locked(void)
+{
+    pthread_condattr_t attr;
+    if (spa_hmi_ack.condInited) return;
+    spa_hmi_ack.condMono = 0;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&spa_hmi_ack.cond, &attr) == 0) {
+            spa_hmi_ack.condMono = 1;
+            spa_hmi_ack.condInited = 1;
+        }
+        pthread_condattr_destroy(&attr);
+    }
+    if (!spa_hmi_ack.condInited) {
+        pthread_cond_init(&spa_hmi_ack.cond, NULL);
+        spa_hmi_ack.condInited = 1;
+    }
+}
+
+static void spa_hmi_ack_deadline(struct timespec *ts, uint64_t addMs, int useMono)
+{
+    uint64_t nsec;
+    clock_gettime(useMono ? CLOCK_MONOTONIC : CLOCK_REALTIME, ts);
+    nsec = (uint64_t)ts->tv_nsec + (addMs % UINT64_C(1000)) * UINT64_C(1000000);
+    ts->tv_sec += (time_t)(addMs / UINT64_C(1000) + nsec / UINT64_C(1000000000));
+    ts->tv_nsec = (long)(nsec % UINT64_C(1000000000));
+}
+
+static int spa_hmi_ack_is_bus_live_locked(void)
+{
+    return spa_hmi_ack.busReadyFn ? (spa_hmi_ack.busReadyFn() != 0) : 0;
+}
+
+static spa_hmi_ack_slot_t *spa_hmi_ack_find_slot_locked(void *stream)
+{
+    unsigned i;
+    if (!stream) return NULL;
+    for (i = 0; i < SPA_HMI_ACK_SLOTS; i++) {
+        if (spa_hmi_ack.slots[i].stream == stream)
+            return &spa_hmi_ack.slots[i];
+    }
+    return NULL;
+}
+
+void spa_audio_set_hmi_ack_ready_fn(int (*fn)(void))
+{
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    spa_hmi_ack.busReadyFn = fn;
+    if (spa_hmi_ack.condInited)
+        pthread_cond_broadcast(&spa_hmi_ack.cond);
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+}
+
+void spa_audio_on_hmi_ack(int dsiAudioType)
+{
+    if (dsiAudioType <= 0 || dsiAudioType >= SPA_HMI_ACK_MAX_TYPE) return;
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    spa_hmi_ack.typeSeq[dsiAudioType]++;
+    if (spa_hmi_ack.condInited)
+        pthread_cond_broadcast(&spa_hmi_ack.cond);
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+}
+
+static void spa_hmi_ack_prepare_begin(void *stream, int32_t airplayAudioType)
+{
+    spa_hmi_ack_slot_t *slot;
+    int dsiType;
+    if (!stream || airplayAudioType < 0) return;
+    dsiType = spa_dio_airplay_to_dsi_audio_type(airplayAudioType);
+    if (dsiType <= 0 || dsiType >= SPA_HMI_ACK_MAX_TYPE) return;
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    slot = spa_hmi_ack_find_slot_locked(stream);
+    if (slot) {
+        slot->pendingDsiType = dsiType;
+        slot->expectedSeq = spa_hmi_ack.typeSeq[dsiType];
+        slot->preparing = 1;
+        slot->stopped = 0;
+        slot->lastUsedSeq = ++spa_hmi_ack.useSeq;
+    }
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+}
+
+static void spa_hmi_ack_prepare_end(void *stream)
+{
+    spa_hmi_ack_slot_t *slot;
+    if (!stream) return;
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    slot = spa_hmi_ack_find_slot_locked(stream);
+    if (slot) slot->preparing = 0;
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+}
+
+static int spa_hmi_ack_callback_wrapper(int timeoutMs, void *ctx)
+{
+    spa_hmi_ack_slot_t *slot;
+    spa_dio_audio_ack_callback_t origCb = NULL;
+    void *origCtx = NULL;
+    int dsiType = 0, preparing = 0, busLive = 0, matched = 0, fellBack = 0;
+    uint64_t expectedSeq = 0, startNs = 0, waitMs = 0, waitBudgetMs = 0;
+
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    slot = spa_hmi_ack_find_slot_locked(ctx);
+    if (slot) {
+        origCb = slot->origCb;
+        origCtx = slot->origCtx;
+        dsiType = slot->pendingDsiType;
+        expectedSeq = slot->expectedSeq;
+        preparing = slot->preparing;
+    }
+    busLive = spa_hmi_ack_is_bus_live_locked();
+    if (!slot || !preparing || timeoutMs < 0 ||
+        dsiType <= 0 || dsiType >= SPA_HMI_ACK_MAX_TYPE || !busLive) {
+        pthread_mutex_unlock(&spa_hmi_ack.lock);
+        return origCb ? origCb(timeoutMs, origCtx) : 1;
+    }
+
+    spa_hmi_ack_ensure_cond_locked();
+    waitBudgetMs = (uint64_t)timeoutMs;
+    startNs = spa_monotonic_ns();
+    while (spa_hmi_ack.typeSeq[dsiType] <= expectedSeq) {
+        uint64_t elapsedMs, remMs, sliceMs;
+        struct timespec dl;
+        if (!spa_hmi_ack_is_bus_live_locked()) {
+            fellBack = 1;
+            break;
+        }
+        elapsedMs = (spa_monotonic_ns() - startNs) / UINT64_C(1000000);
+        if (elapsedMs >= waitBudgetMs) break;
+        remMs = waitBudgetMs - elapsedMs;
+        sliceMs = remMs > UINT64_C(50) ? UINT64_C(50) : remMs;
+        spa_hmi_ack_deadline(&dl, sliceMs, spa_hmi_ack.condMono);
+        (void)pthread_cond_timedwait(&spa_hmi_ack.cond, &spa_hmi_ack.lock, &dl);
+    }
+    matched = (spa_hmi_ack.typeSeq[dsiType] > expectedSeq);
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+
+    waitMs = (spa_monotonic_ns() - startNs) / UINT64_C(1000000);
+    if (!matched && fellBack && origCb) {
+        int remTimeout = (waitMs < waitBudgetMs) ? (int)(waitBudgetMs - waitMs) : 1;
+        LOG_WARN(LOG_MODULE,
+                 "audio prepare: hmi_ack dsi_type=%d bus disconnected after %llu ms, falling back to stock",
+                 dsiType, (unsigned long long)waitMs);
+        return origCb(remTimeout, origCtx);
+    }
+    if (dsiType != 2 || !matched) {
+        LOG_WARN(LOG_MODULE,
+                 "audio prepare: hmi_ack dsi_type=%d via=bus wait_ms=%llu result=%d",
+                 dsiType, (unsigned long long)waitMs, matched ? 1 : 0);
+    }
+    return matched ? 1 : 0;
+}
+
+/* Stock libairplay.so ABI (MU1316 @0x49670, CN K1004 @0x49470): returns void
+ * (r0 still holds `stream` on return!) and refuses to overwrite [stream+0x80]
+ * once non-NULL.  Reserve/populate the slot BEFORE calling real() so there is
+ * no race and so full-table saturation passes (cb, ctx) straight through. */
+HOOK_EXPORT void AudioStreamSetAudioAvailabilityACKCallback(void *stream,
+                                                            spa_dio_audio_ack_callback_t cb,
+                                                            int timeoutMs,
+                                                            void *ctx)
+{
+    static void (*real)(void *, spa_dio_audio_ack_callback_t, int, void *);
+    unsigned i;
+    int wrapped = 0;
+    spa_hmi_ack_slot_t *slot = NULL;
+
+    if (!real)
+        real = (void (*)(void *, spa_dio_audio_ack_callback_t, int, void *))
+            dlsym(RTLD_NEXT, "AudioStreamSetAudioAvailabilityACKCallback");
+    if (!real) return;
+
+    if (!stream || !cb) {
+        real(stream, cb, timeoutMs, ctx);
+        return;
+    }
+
+    pthread_mutex_lock(&spa_hmi_ack.lock);
+    slot = spa_hmi_ack_find_slot_locked(stream);
+    if (slot && !slot->stopped) {
+        /* Stock libairplay refuses to overwrite [stream+0x80] once non-NULL on
+         * an active stream; preserve the accepted (origCb, origCtx). */
+        slot->lastUsedSeq = ++spa_hmi_ack.useSeq;
+        pthread_mutex_unlock(&spa_hmi_ack.lock);
+        real(stream, spa_hmi_ack_callback_wrapper, timeoutMs, stream);
+        return;
+    }
+    if (!slot) {
+        for (i = 0; i < SPA_HMI_ACK_SLOTS; i++) {
+            if (!spa_hmi_ack.slots[i].stream) {
+                slot = &spa_hmi_ack.slots[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        /* Evict only the least-recently-used stopped slot; never evict an
+         * active wrapped stream (pass through directly to stock instead). */
+        for (i = 0; i < SPA_HMI_ACK_SLOTS; i++) {
+            spa_hmi_ack_slot_t *cand = &spa_hmi_ack.slots[i];
+            if (cand->stopped && !cand->preparing &&
+                (!slot || cand->lastUsedSeq < slot->lastUsedSeq)) {
+                slot = cand;
+            }
+        }
+    }
+    if (slot) {
+        slot->stream = stream;
+        slot->origCb = cb;
+        slot->origCtx = ctx;
+        slot->pendingDsiType = 0;
+        slot->expectedSeq = 0;
+        slot->preparing = 0;
+        slot->stopped = 0;
+        slot->lastUsedSeq = ++spa_hmi_ack.useSeq;
+        wrapped = 1;
+    }
+    pthread_mutex_unlock(&spa_hmi_ack.lock);
+
+    if (wrapped)
+        real(stream, spa_hmi_ack_callback_wrapper, timeoutMs, stream);
+    else
+        real(stream, cb, timeoutMs, ctx);
+}
+
 HOOK_EXPORT int AudioStreamPrepare(void *stream)
 {
     static int (*real)(void *);
     int32_t audioType = 0;
-    int mainAudio, added = 0, isNonEnt = 0, result;
+    int ackMainAudio, mainAudio, added = 0, isNonEnt = 0, result;
     uint64_t prepStartNs = 0, prepMs = 0;
     if (!real) real = (int (*)(void *))dlsym(RTLD_NEXT, "AudioStreamPrepare");
     if (!real) return kBadReferenceErr;
-    mainAudio = spa_stock_main_audio_type(stream, &audioType);
+    ackMainAudio = spa_read_main_stream_audio_type(stream, &audioType);
+    mainAudio = ackMainAudio && (spa_enabled() || spa_audio_config()->buffered);
     if (mainAudio) added = spa_stock_main_audio_begin(stream, audioType, "prepare");
     isNonEnt = mainAudio && audioType != SPA_DIO_AUDIO_TYPE_MEDIA &&
                audioType != SPA_DIO_AUDIO_TYPE_ALERT;
@@ -5320,7 +6684,9 @@ HOOK_EXPORT int AudioStreamPrepare(void *stream)
         pthread_mutex_unlock(&spa_pcm_sink.lock);
         spa_pcm_sink_discard_detached_on_non_ent(audioType);
     }
+    if (ackMainAudio) spa_hmi_ack_prepare_begin(stream, audioType);
     result = real(stream); /* never hold ioLock through HMI ACK / QSA re-entry */
+    if (ackMainAudio) spa_hmi_ack_prepare_end(stream);
     if (isNonEnt) {
         prepMs = (spa_monotonic_ns() - prepStartNs) / UINT64_C(1000000);
         LOG_WARN(LOG_MODULE,
@@ -5337,18 +6703,23 @@ HOOK_EXPORT void AudioStreamStop(void *stream, unsigned char drain)
 {
     static void (*real)(void *, unsigned char);
     int32_t audioType = 0;
-    int mainAudio, fastStop = 0;
+    int mainAudio, fastStop = 0, isNonEnt = 0;
+    uint64_t stopStartNs, stopMs;
     if (!real) real = (void (*)(void *, unsigned char))dlsym(RTLD_NEXT, "AudioStreamStop");
     if (!real) return;
     mainAudio = spa_stock_main_audio_type(stream, &audioType);
     if (mainAudio) (void)spa_stock_main_audio_begin(stream, audioType, "stop");
+    isNonEnt = mainAudio && audioType != SPA_DIO_AUDIO_TYPE_MEDIA &&
+               audioType != SPA_DIO_AUDIO_TYPE_ALERT;
     fastStop = mainAudio && audioType == SPA_DIO_AUDIO_TYPE_MEDIA && !drain;
     if (fastStop) {
         pthread_mutex_lock(&spa_pcm_sink.lock);
         spa_pcm_sink.stockMediaStopDiscardDepth++;
         pthread_mutex_unlock(&spa_pcm_sink.lock);
     }
+    stopStartNs = spa_monotonic_ns();
     real(stream, drain); /* workers and stock tornDown complete before unblocking */
+    stopMs = (spa_monotonic_ns() - stopStartNs) / UINT64_C(1000000);
     if (fastStop) {
         pthread_mutex_lock(&spa_pcm_sink.lock);
         if (spa_pcm_sink.stockMediaStopDiscardDepth > 0)
@@ -5356,6 +6727,29 @@ HOOK_EXPORT void AudioStreamStop(void *stream, unsigned char drain)
         pthread_mutex_unlock(&spa_pcm_sink.lock);
     }
     if (mainAudio) spa_stock_main_audio_end(stream, "stop_done");
+    if (stream) {
+        pthread_mutex_lock(&spa_hmi_ack.lock);
+        {
+            spa_hmi_ack_slot_t *slot = spa_hmi_ack_find_slot_locked(stream);
+            if (slot && !slot->preparing) {
+                /* Keep (stream, origCb, origCtx) intact so stop -> re-prepare
+                 * without re-registering still synchronizes; mark stopped so
+                 * LRU eviction prefers reclaiming finished streams first. */
+                slot->stopped = 1;
+                slot->lastUsedSeq = ++spa_hmi_ack.useSeq;
+            }
+        }
+        pthread_mutex_unlock(&spa_hmi_ack.lock);
+    }
+    /* Emit timing log only AFTER releasing stockMediaStopDiscardDepth and
+     * route ownership so log I/O never extends discard/route windows. */
+    if (isNonEnt || stopMs >= UINT64_C(500)) {
+        LOG_WARN(LOG_MODULE,
+                 "audio stop: main=%d audio_type=%d drain=%u real_ms=%llu",
+                 mainAudio, (int)audioType, (unsigned)drain,
+                 (unsigned long long)stopMs);
+    }
+    (void)stopMs;
 }
 
 static spa_dio_audio_type_callback_t spa_dio_resolve_audio_type_callback(void)
@@ -5770,7 +7164,7 @@ static void spa103_retry_now_playing_after_media(void)
     hook_result_t result;
     int hasMedia;
 
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return;
     hasMedia = spa103_render.state == SPA_103_RENDER_RUNNING &&
                spa_apap_lifecycle_playing(&spa103_render.lifecycle) &&
                spa103_render.framesIn != 0;
@@ -5845,12 +7239,14 @@ static void spa_pcm_sink_reset_detached_clock_locked(void)
  * A bounded from..until FLUSH deliberately does not use this operation: QSA
  * periods do not retain APAP sequence/RTP tags, so they cannot be pruned
  * selectively without also discarding valid samples outside the interval. */
-static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMedia)
+static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMedia,
+                                           int *drainedOut)
 {
     static spa_snd_flush_t realFlush;
     static spa_snd_prepare_t realPrepare;
     snd_pcm_t *handle = 0;
     int detached = 0;
+    int nonMediaSkipped = 0;
     int discarded = 0;
     int flushResult = -1;
     int prepareResult = -1;
@@ -5858,6 +7254,7 @@ static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMed
     uint64_t failures = 0;
     uint64_t flushStartNs, flushNs = 0;
 
+    if (drainedOut) *drainedOut = 0;
     spa_pcm_io_lock();
     /* The software prune may have waited for this I/O lock across reconnect.
      * Once checked here, new-generation writes cannot reach QSA until unlock. */
@@ -5869,18 +7266,29 @@ static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMed
     }
     pthread_mutex_unlock(&spa103_render.lock);
     pthread_mutex_lock(&spa_pcm_sink.lock);
-    if ((!skipIfNonMedia || !spa_media_route_nonmedia(&spa_pcm_sink.route)) &&
-        spa_pcm_sink.handle && spa_pcm_sink.expandedParams &&
+    if (spa_pcm_sink.handle && spa_pcm_sink.expandedParams &&
         spa_pcm_sink.paramsState == SPA_PCM_PARAMS_READY) {
-        handle = spa_pcm_sink.handle;
-        detached = spa_pcm_sink.detached;
+        if (skipIfNonMedia && spa_media_route_nonmedia(&spa_pcm_sink.route)) {
+            nonMediaSkipped = 1;
+            spa_pcm_sink.bufferedNeedsDiscard = 1;
+        } else {
+            handle = spa_pcm_sink.handle;
+            detached = spa_pcm_sink.detached;
+        }
+    } else {
+        spa_pcm_sink.bufferedNeedsDiscard = 0;
     }
     pthread_mutex_unlock(&spa_pcm_sink.lock);
 
     if (!handle) {
         spa_pcm_io_unlock();
+        /* No open expanded media handle, or non-media already preempted the route
+         * (with bufferedNeedsDiscard armed so any surviving DMA is discarded before
+         * buffered media writes resume). */
+        if (drainedOut) *drainedOut = 1;
         STATE_TRACE("QSA_TIMELINE_FLUSH",
-                    "action=skip reason=no_expanded_handle");
+                    "action=skip reason=%s",
+                    nonMediaSkipped ? "nonmedia_route" : "no_expanded_handle");
         return 1;
     }
 
@@ -5919,7 +7327,12 @@ static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMed
         if (flushResult == 0 && prepareResult == 0) {
             flushes = ++spa_pcm_sink.timelineFlushes;
             spa_pcm_sink.detachedNeedsPrepare = 0;
+            spa_pcm_sink.bufferedNeedsDiscard = 0;
         } else {
+            if (flushResult == 0)
+                spa_pcm_sink.bufferedNeedsDiscard = 0;
+            else
+                spa_pcm_sink.bufferedNeedsDiscard = 1;
             if (spa_pcm_prepare_pending_after_flush(flushResult,
                                                     prepareResult))
                 spa_pcm_sink.detachedNeedsPrepare = 1;
@@ -5929,6 +7342,7 @@ static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMed
     pthread_mutex_unlock(&spa_pcm_sink.lock);
     spa_pcm_io_unlock();
 
+    if (drainedOut) *drainedOut = (flushResult == 0);
     if (flushResult == 0 && prepareResult == 0) {
         LOG_WARN(LOG_MODULE,
                  "audio sink: flushed previous buffered timeline handle=%p "
@@ -5956,14 +7370,14 @@ static int spa_pcm_sink_drain_buffered_qsa(uint32_t generation, int skipIfNonMed
     return 1;
 }
 
-static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation)
+static int spa_pcm_sink_flush_buffered_timeline(uint32_t generation, int *drainedOut)
 {
-    return spa_pcm_sink_drain_buffered_qsa(generation, 0);
+    return spa_pcm_sink_drain_buffered_qsa(generation, 1, drainedOut);
 }
 
-static int spa_pcm_sink_pause_drain(uint32_t generation)
+static int spa_pcm_sink_pause_drain(uint32_t generation, int *drainedOut)
 {
-    return spa_pcm_sink_drain_buffered_qsa(generation, 1);
+    return spa_pcm_sink_drain_buffered_qsa(generation, 1, drainedOut);
 }
 
 /* During the first ~20 seconds the nominal 48-kHz contract is a much safer
@@ -6010,6 +7424,7 @@ static void spa_pcm_sink_close_detached(const char *reason)
         spa_pcm_sink.expandedParams = 0;
         spa_pcm_sink.closeFlushSuppressed = 0;
         spa_pcm_sink.detachedNeedsPrepare = 0;
+        spa_pcm_sink.bufferedNeedsDiscard = 0;
         spa_pcm_sink.reclaimStage = SPA_PCM_RECLAIM_NONE;
         spa_pcm_sink.sourceChannels = 0;
         spa_pcm_sink.outputChannels = 0;
@@ -6050,7 +7465,7 @@ static size_t spa_buffered_pcm_playing_fill(unsigned channels)
 {
     size_t fill = 0;
 
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     spa103_render_maybe_prime_locked();
     if (spa103_render.state == SPA_103_RENDER_RUNNING &&
         spa_apap_lifecycle_playing(&spa103_render.lifecycle) &&
@@ -6064,7 +7479,7 @@ static size_t spa_buffered_pcm_pending(unsigned channels)
 {
     size_t pending = 0;
 
-    pthread_mutex_lock(&spa103_render.lock);
+    if (!spa103_lock_for_sink()) return 0;
     /* The detached owner asks whether a full period exists before it calls
      * read().  Let that path cross the same initial-prime threshold itself;
      * otherwise a session whose type-100 owner disappeared early could reach
@@ -6236,20 +7651,51 @@ static int spa_pcm_sink_write_one_detached_period(void)
         probeStatus = ((spa_pcm_sink.detachedWrites + 1u) % 256u) == 0;
         previousWriteNs = spa_pcm_sink.detachedClock.lastWriteNs;
         reacquireMediaRoute = !spa_pcm_sink.route.hook_owned;
-        pthread_mutex_unlock(&spa_pcm_sink.lock);
-
-        /* A paused 103 receiver remains alive. Claim Media only after the
-         * playing/primed/full-period test above, never merely on a timer.
-         * routeLock orders this callback before a stock main Prepare. */
-        if (reacquireMediaRoute &&
-            !spa_pcm_sink_request_hook_media_route(
-                "detached_buffered", "stock_main_stopped")) {
-            pthread_mutex_lock(&spa_pcm_sink.lock);
-            spa_pcm_sink.route.reacquire_after_ns =
-                spa_monotonic_ns() + SPA_MEDIA_ROUTE_RETRY_DELAY_NS;
+        {
+            int needsDiscard = spa_pcm_sink.bufferedNeedsDiscard;
             pthread_mutex_unlock(&spa_pcm_sink.lock);
-            spa_pcm_io_unlock();
-            return 0; /* no unowned buffered writes after a failed declaration */
+
+            /* A paused 103 receiver remains alive. Claim Media only after the
+             * playing/primed/full-period test above, never merely on a timer.
+             * routeLock orders this callback before a stock main Prepare. */
+            if (reacquireMediaRoute &&
+                !spa_pcm_sink_request_hook_media_route(
+                    "detached_buffered", "stock_main_stopped")) {
+                pthread_mutex_lock(&spa_pcm_sink.lock);
+                spa_pcm_sink.route.reacquire_after_ns =
+                    spa_monotonic_ns() + SPA_MEDIA_ROUTE_RETRY_DELAY_NS;
+                pthread_mutex_unlock(&spa_pcm_sink.lock);
+                spa_pcm_io_unlock();
+                return 0; /* no unowned buffered writes after a failed declaration */
+            }
+            if (needsDiscard) {
+                static spa_snd_flush_t realFlush;
+                int drainRc = spa_pcm_playback_drain_native(handle);
+                if (drainRc != 0) {
+                    if (!realFlush)
+                        realFlush = (spa_snd_flush_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_flush");
+                    if (realFlush) drainRc = realFlush(handle, SND_PCM_CHANNEL_PLAYBACK);
+                }
+                if (drainRc != 0) {
+                    LOG_ERROR(LOG_MODULE,
+                              "audio sink: detached pending discard failed handle=%p result=%d",
+                              handle, drainRc);
+                    spa_pcm_io_unlock();
+                    return 0;
+                }
+                pthread_mutex_lock(&spa_pcm_sink.lock);
+                if (spa_pcm_sink.handle == handle && spa_pcm_sink.detached &&
+                    spa_pcm_sink.expandedParams) {
+                    spa_pcm_sink.bufferedNeedsDiscard = 0;
+                    spa_pcm_sink.detachedNeedsPrepare = 1;
+                }
+                pthread_mutex_unlock(&spa_pcm_sink.lock);
+                pthread_mutex_lock(&spa103_render.lock);
+                spa103_render.qsaDrained = 1;
+                spa103_qsa_spans_reset_locked();
+                pthread_mutex_unlock(&spa103_render.lock);
+                needsPrepare = 1;
+            }
         }
         /* Normally our flush interposer keeps this exact handle running across
          * CQNXSoundIF's close.  Retain the prepare fallback for the race where
@@ -6296,10 +7742,18 @@ static int spa_pcm_sink_write_one_detached_period(void)
         if ((written == -EIO || written == -ETIMEDOUT) &&
             spa_pcm_recover_underrun(handle, 1)) {
             autoRecovery = 1;
+            pthread_mutex_lock(&spa103_render.lock);
+            spa103_render.qsaDrained = 1;
+            spa103_qsa_spans_reset_locked();
+            pthread_mutex_unlock(&spa103_render.lock);
             spa_pcm_sink_preroll_silence(realWrite, handle, bytes, channels);
             written = spa_pcm_write_bounded(realWrite, handle,
                 spa_pcm_sink.scratch, bytes, channels, 1, 1);
         }
+#ifdef CARPLAY_CABIN_LAB
+        cabin_accepted(spa_pcm_sink.scratch, written, got, channels,
+                       autoRecovery ? CABIN_GAP : 0, CABIN_BUFFERED);
+#endif
         acceptedFrames = spa_pcm_write_accepted_frames(
             (int64_t)written, channels * sizeof(int32_t), got);
         (void)spa_buffered_pcm_commit(acceptedFrames, channels);
@@ -6433,15 +7887,101 @@ static unsigned spa_audio_requested_output_channels(void)
            SPA_PCM_5_1_2_CHANNELS : SPA_PCM_5_1_CHANNELS;
 }
 
+/* ── QSA DCMD_PCM_SET_SAD_METADATA (0x8018fa01) ─────────────────────────────
+ *
+ * Verified byte-for-byte against deva-ctrl-qc.so pcm_devctl (0x3f8a8..0x3f908)
+ * and dio::CQNXSoundIF::createMetadata in MU1316 (0x4881c) and CN K1004
+ * (0x471e4).  deva stores these fields in [card + 0x2b31..0x2b44] and reads
+ * them during session_csd_setup_playback (prepare) and start to build the MOST
+ * TDM SAD header.  Without this devctl on cold buffered bootstrap (where stock
+ * CQNXSoundIF::createMetadata never runs), deva falls back to asad=0xfc (6ch)
+ * and bitrate=0, causing J525 5.1.2 (V850 0xC2806: ASAD&3==0 -> Bank 1) to
+ * drop discrete Height channels 6/7 (#189). */
+#define SPA_DCMD_PCM_SET_SAD_METADATA 0x8018fa01u
+
+typedef struct {
+    uint8_t  media_type;    /* +0x00 -> deva +0x2b31: 0 (Audio/PCM) */
+    uint8_t  asad;          /* +0x01 -> deva +0x2b32: 2ch=0xc0, 6ch=0xfc, 8ch=0xff */
+    uint8_t  cgms;          /* +0x02 -> deva +0x2b33: 0 */
+    uint8_t  codec_type;    /* +0x03 -> deva +0x2b34: 1 (LPCM) */
+    uint8_t  sample_width;  /* +0x04 -> deva +0x2b35: bits (24 = 0x18) */
+    uint8_t  pad0[3];       /* +0x05..+0x07 */
+    uint32_t sample_rate;   /* +0x08 -> deva +0x2b38: 48000 */
+    uint8_t  bits;          /* +0x0c -> deva +0x2b3c: bits (24 = 0x18) */
+    uint8_t  pad1[3];       /* +0x0d..+0x0f */
+    uint32_t bitrate;       /* +0x10 -> deva +0x2b44: channels * bits * sample_rate */
+    uint32_t pad2;          /* +0x14..+0x17 */
+} spa_sad_metadata_t;
+
+typedef char spa_sad_metadata_size_check[sizeof(spa_sad_metadata_t) == 24u ? 1 : -1];
+typedef int (*spa_devctl_t)(int, int, void *, size_t, int *);
+
+static uint8_t spa_sad_asad_for_channels(unsigned channels)
+{
+    /* Exact lookup table from stock libairplay.so (MU1316 0xa9ff0, K1004 0xa8f40). */
+    static const uint8_t kAsad[8] = {
+        0x20u, 0xc0u, 0xe0u, 0xccu, 0xecu, 0xfcu, 0xefu, 0xffu
+    };
+    if (channels >= 1u && channels <= 8u) return kAsad[channels - 1u];
+    return 0xffu;
+}
+
+static int spa_pcm_set_sad_metadata(snd_pcm_t *handle, unsigned channels,
+                                    unsigned bits, unsigned rate,
+                                    const char *reason)
+{
+    static int (*descriptor)(snd_pcm_t *, int);
+    static spa_devctl_t devctlFn;
+    spa_sad_metadata_t sad;
+    int fd, rc;
+
+    if (!handle || !channels || !bits || !rate) return -EINVAL;
+    if (!descriptor)
+        descriptor = (int (*)(snd_pcm_t *, int))dlsym(RTLD_NEXT, "snd_pcm_file_descriptor");
+    if (!devctlFn)
+        devctlFn = (spa_devctl_t)dlsym(RTLD_NEXT, "devctl");
+    if (!descriptor || !devctlFn) {
+        LOG_WARN(LOG_MODULE,
+                 "audio sink: SAD metadata skipped (%s): descriptor=%d devctl=%d",
+                 reason ? reason : "?", descriptor != 0, devctlFn != 0);
+        return -ENOSYS;
+    }
+
+    fd = descriptor(handle, SND_PCM_CHANNEL_PLAYBACK);
+    if (fd < 0) {
+        LOG_WARN(LOG_MODULE,
+                 "audio sink: SAD metadata skipped (%s): invalid playback fd=%d",
+                 reason ? reason : "?", fd);
+        return fd;
+    }
+
+    memset(&sad, 0, sizeof(sad));
+    sad.media_type = 0u;
+    sad.asad = spa_sad_asad_for_channels(channels);
+    sad.cgms = 0u;
+    sad.codec_type = 1u;
+    sad.sample_width = (uint8_t)bits;
+    sad.sample_rate = (uint32_t)rate;
+    sad.bits = (uint8_t)bits;
+    sad.bitrate = (uint32_t)(channels * bits * rate);
+
+    rc = devctlFn(fd, (int)SPA_DCMD_PCM_SET_SAD_METADATA, &sad, sizeof(sad), NULL);
+    LOG_WARN(LOG_MODULE,
+             "audio sink: SAD metadata (%s): %uch/%ubit/%uHz asad=0x%02x bitrate=0x%x fd=%d rc=%d",
+             reason ? reason : "?", channels, bits, rate,
+             (unsigned)sad.asad, (unsigned)sad.bitrate, fd, rc);
+    return rc;
+}
+
 /* ── dio::CQNXSoundIF::createMetadata ───────────────────────────────────────
  *
  * The SAD (speaker-allocation) header that rides beside the PCM on MOST is built here and
  * pushed to the driver with DCMD_PCM_SET_SAD_METADATA.  deva logs it as
  * "convert_sad_header_to_csd: ... asad=0x%x ... sample_width=0x%x".
  *
- * We widen the ASBD to six channels, but this call still carries the stock stereo count, so
- * the header announces asad=0xc0 -- two active channels -- while six slots are actually
- * formed.  The working internal-media path announces asad=0xfc with sample_width=24.
+ * We widen the ASBD to 6 or 8 channels, but stock's call still carries stereo, so
+ * the header would announce asad=0xc0 -- two active channels -- while 6/8 slots are
+ * actually formed.  Internal multichannel announces asad=0xfc (6ch) / 0xff (8ch) at 24-bit.
  *
  * The function documents its own arguments in its log string:
  *     "[%s]<AUDIO>nChannels: %u, nBitsPerChannel: %u, nSampleRate: %u"
@@ -6458,14 +7998,20 @@ static void spa_adjust_create_metadata(const char *which, uint32_t *channels,
     uint32_t forcedCh = inCh, forcedBits = inBits;
 
     /* Params widening is limited to the tracked 48-kHz media sink. A global
-     * AUDIO_SPATIAL flag is not evidence that a 44.1-kHz AAC or voice device
-     * became PCM6. Its SAD must keep the actual stock geometry. */
+     * AUDIO_SPATIAL flag is not evidence that a 44.1-kHz AAC or mono voice/nav
+     * device became multichannel. Its SAD must keep the actual stock geometry.
+     * Note: a cold-bootstrapped buffered handle stores sourceChannels=6/8 until
+     * stock type-100 reclaims params; allow stereo inCh==2 during detached or
+     * SPA_PCM_RECLAIM_OPEN so stock never downgrades live 6ch/8ch SAD to 0xc0. */
     pthread_mutex_lock(&spa_pcm_sink.lock);
-    if(rate!=SPA_SR || !spa_pcm_sink.handle ||
-       spa_pcm_sink.paramsState!=SPA_PCM_PARAMS_READY ||
-       !spa_pcm_sink.expandedParams || spa_pcm_sink.outputChannels!=want ||
-       spa_pcm_sink.sourceChannels!=inCh)
-        want=0;
+    if (rate != SPA_SR || !spa_pcm_sink.handle ||
+        spa_pcm_sink.paramsState != SPA_PCM_PARAMS_READY ||
+        !spa_pcm_sink.expandedParams || spa_pcm_sink.outputChannels != want ||
+        !(spa_pcm_sink.sourceChannels == inCh ||
+          ((spa_pcm_sink.detached ||
+            spa_pcm_sink.reclaimStage == SPA_PCM_RECLAIM_OPEN) &&
+           inCh == 2u)))
+        want = 0;
     pthread_mutex_unlock(&spa_pcm_sink.lock);
 
     if (want) {
@@ -6705,6 +8251,10 @@ static int spa_pcm_sink_bootstrap_buffered(void)
     stage = "params";
     result = realParams(handle, &params);
     if (result != 0) goto fail;
+    /* Set MOST SAD metadata before prepare so deva's session_csd_setup_playback
+     * emits the true channel count (asad=0xff for 8ch / 0xfc for 6ch, bitrate)
+     * instead of falling back to its 6ch default asad=0xfc / bitrate=0 (#189). */
+    (void)spa_pcm_set_sad_metadata(handle, channels, 24u, SPA_SR, "cold_buffered");
     stage = "prepare";
     result = realPrepare(handle, SND_PCM_CHANNEL_PLAYBACK);
     if (result != 0) goto fail;
@@ -6755,6 +8305,7 @@ static int spa_pcm_sink_bootstrap_buffered(void)
     spa_pcm_sink.closeFlushSuppressed = 0;
     spa_pcm_sink.closeFlushChannel = 0;
     spa_pcm_sink.detachedNeedsPrepare = 0;
+    spa_pcm_sink.bufferedNeedsDiscard = 0;
     spa_pcm_sink.reclaimStage = SPA_PCM_RECLAIM_NONE;
     spa_pcm_sink_reset_stock_counters_locked();
     spa_pcm_sink.detachedWrites = 0;
@@ -6896,6 +8447,7 @@ HOOK_EXPORT int snd_pcm_open_name(snd_pcm_t **handle, char *name, int mode)
         spa_pcm_sink.closeFlushSuppressed = 0;
         spa_pcm_sink.closeFlushChannel = 0;
         spa_pcm_sink.detachedNeedsPrepare = 0;
+        spa_pcm_sink.bufferedNeedsDiscard = 0;
         spa_pcm_sink.reclaimStage = SPA_PCM_RECLAIM_NONE;
         spa_pcm_sink_reset_stock_counters_locked();
         spa_pcm_sink.detachedWrites = 0;
@@ -6929,6 +8481,13 @@ HOOK_EXPORT int snd_pcm_open_name(snd_pcm_t **handle, char *name, int mode)
             LOG_INFO(LOG_MODULE,
                      "audio sink: captured ann4_dio_voice playback handle=%p (voiceGainQ13=%u)",
                      *handle, (unsigned)spa_audio_config()->voiceGainQ13);
+        } else if (!strcmp(name, "tel2_dio_phone")) {
+            pthread_mutex_lock(&spa_pcm_sink.lock);
+            spa_pcm_sink.tel2Handle = *handle;
+            pthread_mutex_unlock(&spa_pcm_sink.lock);
+            LOG_WARN(LOG_MODULE,
+                     "audio phone: opened tel2_dio_phone handle=%p mode=0x%x",
+                     *handle, (unsigned)mode);
         }
     } else if (result == 0 && handle && *handle && name &&
                (mode & SND_PCM_OPEN_CAPTURE) && !strcmp(name, "mic2_dio")) {
@@ -6951,8 +8510,9 @@ HOOK_EXPORT int snd_pcm_open_name(snd_pcm_t **handle, char *name, int mode)
         pthread_mutex_unlock(&spa_pcm_sink.lock);
         LOG_WARN(LOG_MODULE,
                  "audio capture: opened mic2_dio handle=%p mode=0x%x "
-                 "audio_type=%d since_prepare_ms=%llu",
+                 "audio_type=%d micGainQ13=%u since_prepare_ms=%llu",
                  *handle, (unsigned)mode, (int)prepType,
+                 (unsigned)spa_audio_config()->micGainQ13,
                  (unsigned long long)sincePrepareMs);
         (void)sincePrepareMs;
         (void)prepType;
@@ -7327,7 +8887,11 @@ HOOK_EXPORT int snd_pcm_plugin_params(snd_pcm_t *handle, snd_pcm_channel_params_
         spa_pcm_sink.paramsState = result ? SPA_PCM_PARAMS_FAILED : SPA_PCM_PARAMS_READY;
     else result = -ECANCELED;
     pthread_mutex_unlock(&spa_pcm_sink.lock);
-    if (result == 0 && expanded) spa_rt_upmix_start(handle);
+    if (result == 0 && expanded) {
+        (void)spa_pcm_set_sad_metadata(handle, channels, 24u, SPA_SR,
+                                       "expanded_params");
+        spa_rt_upmix_start(handle);
+    }
     spa_pcm_io_unlock();
     STATE_TRACE("QSA_PARAMS_COMMIT", "result=%d expanded=%d channels=%u writable=%d",
                 result, expanded, channels, result == 0);
@@ -7685,6 +9249,9 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
     unsigned sourceChannels, outputChannels;
     size_t sourceFrameBytes, outputFrameBytes, frames, outputBytes;
     size_t bufferedFrames = 0;
+#ifdef CARPLAY_CABIN_LAB
+    int cabinMedia;
+#endif
     enum spa_pcm_period_source periodSource;
     ssize_t written;
     int useBridge, bufferedOwnsMedia, needsPrepare, writeError = 0;
@@ -7821,6 +9388,42 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
         spa_pcm_sink.bufferedSilenced = 1;
     }
     if (bufferedOwnsMedia) {
+        if (spa_pcm_sink.bufferedNeedsDiscard) {
+            static spa_snd_flush_t realFlush;
+            int drainRc, prepRc;
+            pthread_mutex_unlock(&spa_pcm_sink.lock);
+            drainRc = spa_pcm_playback_drain_native(handle);
+            if (drainRc != 0) {
+                if (!realFlush)
+                    realFlush = (spa_snd_flush_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_flush");
+                if (realFlush) drainRc = realFlush(handle, SND_PCM_CHANNEL_PLAYBACK);
+            }
+            if (!realPrepare)
+                realPrepare = (spa_snd_prepare_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_prepare");
+            prepRc = (drainRc == 0 && realPrepare)
+                ? realPrepare(handle, SND_PCM_CHANNEL_PLAYBACK) : -1;
+            pthread_mutex_lock(&spa_pcm_sink.lock);
+            if (drainRc == 0 && handle == spa_pcm_sink.handle && spa_pcm_sink.expandedParams) {
+                spa_pcm_sink.bufferedNeedsDiscard = 0;
+                if (spa103_lock_for_sink()) {
+                    spa103_render.qsaDrained = 1;
+                    spa103_qsa_spans_reset_locked();
+                    pthread_mutex_unlock(&spa103_render.lock);
+                }
+            }
+            if (drainRc != 0 || prepRc != 0 || handle != spa_pcm_sink.handle ||
+                !spa_pcm_sink.expandedParams) {
+                if (drainRc == 0 && handle == spa_pcm_sink.handle && spa_pcm_sink.expandedParams)
+                    spa_pcm_sink.detachedNeedsPrepare = 1;
+                pthread_mutex_unlock(&spa_pcm_sink.lock);
+                spa_pcm_io_unlock();
+                LOG_ERROR(LOG_MODULE,
+                          "audio sink: stock pending discard failed handle=%p drain=%d prepare=%d",
+                          handle, drainRc, prepRc);
+                return spa_stock_write_result(-EIO, size, EIO);
+            }
+            spa_pcm_sink.detachedNeedsPrepare = 0;
+        }
         if (spa_pcm_sink.bufferedSilenced) {
             spa_pcm_sink.bufferedSilenced = 0;
             spa103_render_arm_ramp(SPA_103_RESUME_RAMP_FRAMES);
@@ -7829,6 +9432,9 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
                                                outputChannels);
     }
     periodSource = spa_pcm_period_source(bufferedOwnsMedia, bufferedFrames);
+#ifdef CARPLAY_CABIN_LAB
+    cabinMedia = !spa_media_route_nonmedia(&spa_pcm_sink.route);
+#endif
     if (periodSource == SPA_PCM_PERIOD_FROM_SILENCE) {
         size_t readyFrames = spa_buffered_pcm_pending(outputChannels);
         spa_pcm_sink.bufferedSilenced = 1;
@@ -7880,6 +9486,21 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
     written = spa_pcm_write_bounded(real, handle, spa_pcm_sink.scratch,
                                      outputBytes, outputChannels, 0, bufferedOwnsMedia);
     writeError = errno;
+#ifdef CARPLAY_CABIN_LAB
+    if (cabinMedia) {
+        int rt = periodSource == SPA_PCM_PERIOD_FROM_REALTIME;
+        if (rt && written > 0)
+            cabin_push(CABIN_REALTIME, buffer,
+                       spa_pcm_write_accepted_frames(written, outputFrameBytes, frames),
+                       sourceChannels, SPA_SR, 0, SPA_DECODED_PCM_STEREO);
+        cabin_accepted(spa_pcm_sink.scratch, written, frames, outputChannels,
+                       periodSource == SPA_PCM_PERIOD_FROM_SILENCE ? CABIN_GAP : 0,
+                       rt ? CABIN_REALTIME : CABIN_BUFFERED);
+    } else {
+        /* Mark the discontinuity without recording the non-media source. */
+        cabin_push(CABIN_OUTPUT, buffer, 0, outputChannels, SPA_SR, CABIN_AUX, 0);
+    }
+#endif
     if (periodSource == SPA_PCM_PERIOD_FROM_BUFFERED) {
         size_t acceptedFrames = spa_pcm_write_accepted_frames(
             (int64_t)written, outputFrameBytes, bufferedFrames);
@@ -8034,6 +9655,29 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_write(snd_pcm_t *handle, const void *buffer, 
     return (ssize_t)(((size_t)written / outputFrameBytes) * sourceFrameBytes);
 }
 
+/* Optional linear gain + C1-continuous soft-knee limiter for mic2_dio capture
+ * (AUDIO_MIC_GAIN_DB, default 0 dB = bit-exact bypass).  Stays strictly linear
+ * below 24576 (-2.5 dBFS) so iOS AEC sees undistorted echo during normal speech,
+ * and smoothly compresses peaks above -2.5 dBFS into the remaining 8191 headroom. */
+static void spa_pcm_apply_mic_gain_s16(int16_t *pcm, size_t samples,
+                                       uint32_t gainQ13)
+{
+    size_t i;
+
+    if (!pcm || !samples || gainQ13 == SPA_VOICE_GAIN_Q13_UNITY) return;
+    for (i = 0; i < samples; i++) {
+        int32_t prod = (int32_t)pcm[i] * (int32_t)gainQ13;
+        int32_t x = (prod >= 0 ? prod + 4096 : prod - 4096) / 8192;
+        int32_t ax = x < 0 ? -x : x;
+        if (ax > 24576) {
+            int32_t excess = ax - 24576;
+            ax = 24576 + (int32_t)(((int64_t)excess * 8191) / (excess + 8191));
+            x = x < 0 ? -ax : ax;
+        }
+        pcm[i] = (int16_t)x;
+    }
+}
+
 HOOK_EXPORT ssize_t snd_pcm_plugin_read(snd_pcm_t *handle, void *buffer, size_t size)
 {
     static spa_snd_read_t real;
@@ -8051,9 +9695,12 @@ HOOK_EXPORT ssize_t snd_pcm_plugin_read(snd_pcm_t *handle, void *buffer, size_t 
     savedErrno = errno;
 
     if (got >= (ssize_t)sizeof(int16_t) && buffer) {
-        const int16_t *pcm = (const int16_t *)buffer;
+        int16_t *pcm = (int16_t *)buffer;
         size_t samples = (size_t)got / sizeof(int16_t);
+        uint32_t micGainQ13 = spa_audio_config()->micGainQ13;
         size_t i;
+        if (micGainQ13 != SPA_VOICE_GAIN_Q13_UNITY)
+            spa_pcm_apply_mic_gain_s16(pcm, samples, micGainQ13);
         for (i = 0; i < samples; i++) {
             int32_t v = pcm[i];
             unsigned av = (unsigned)(v < 0 ? -v : v);
@@ -8116,7 +9763,29 @@ HOOK_EXPORT int snd_pcm_plugin_flush(snd_pcm_t *handle, int channel)
 
     if (!real) real = (spa_snd_flush_t)dlsym(RTLD_NEXT, "snd_pcm_plugin_flush");
     if (!real) return -1;
-    if (!spa_pcm_tracked_handle(handle)) return real(handle, channel);
+    if (!spa_pcm_tracked_handle(handle)) {
+        if (handle) {
+            int isTel2 = 0, isMic2 = 0;
+            pthread_mutex_lock(&spa_pcm_sink.lock);
+            isTel2 = (handle == spa_pcm_sink.tel2Handle);
+            isMic2 = (handle == spa_pcm_sink.mic2Handle);
+            pthread_mutex_unlock(&spa_pcm_sink.lock);
+            if (isTel2 || isMic2) {
+                uint64_t flushStartNs = spa_monotonic_ns();
+                int res = real(handle, channel);
+                int savedErrno = errno;
+                uint64_t flushMs = (spa_monotonic_ns() - flushStartNs) / UINT64_C(1000000);
+                LOG_WARN(LOG_MODULE,
+                         "audio %s: flush handle=%p ch=%d real_ms=%llu result=%d",
+                         isTel2 ? "phone" : "capture", handle, channel,
+                         (unsigned long long)flushMs, res);
+                (void)flushMs;
+                errno = savedErrno;
+                return res;
+            }
+        }
+        return real(handle, channel);
+    }
 
     /* Static audit of the accepted stock libairplay.so (sha256
      * 01c116b1674215daa0602d556a6d9b2eb48c2113ca294ea1f5d58787e3f656f2):
@@ -8199,12 +9868,16 @@ HOOK_EXPORT int snd_pcm_close(snd_pcm_t *handle)
 
     if (!real) real = (spa_snd_close_t)dlsym(RTLD_NEXT, "snd_pcm_close");
     if (!real) return -1;
+    int wasMic2 = 0, wasTel2 = 0, mic2NonZero = 0;
+    uint64_t mic2Reads = 0, mic2ZeroReads = 0;
     if (handle) {
-        int wasMic2 = 0, mic2NonZero = 0;
-        uint64_t mic2Reads = 0, mic2ZeroReads = 0;
         pthread_mutex_lock(&spa_pcm_sink.lock);
         if (handle == spa_pcm_sink.ann3Handle) spa_pcm_sink.ann3Handle = 0;
         if (handle == spa_pcm_sink.ann4Handle) spa_pcm_sink.ann4Handle = 0;
+        if (handle == spa_pcm_sink.tel2Handle) {
+            wasTel2 = 1;
+            spa_pcm_sink.tel2Handle = 0;
+        }
         if (handle == spa_pcm_sink.mic2Handle) {
             wasMic2 = 1;
             mic2Reads = spa_pcm_sink.mic2Reads;
@@ -8218,18 +9891,35 @@ HOOK_EXPORT int snd_pcm_close(snd_pcm_t *handle)
             spa_pcm_sink.mic2FirstNonZeroLogged = 0;
         }
         pthread_mutex_unlock(&spa_pcm_sink.lock);
-        if (wasMic2) {
-            LOG_WARN(LOG_MODULE,
-                     "audio capture: closed mic2_dio handle=%p reads=%llu "
-                     "zero_reads=%llu had_nonzero=%d",
-                     handle, (unsigned long long)mic2Reads,
-                     (unsigned long long)mic2ZeroReads, mic2NonZero);
+    }
+    if (!spa_pcm_tracked_handle(handle)) {
+        if (wasMic2 || wasTel2) {
+            uint64_t closeStartNs = spa_monotonic_ns();
+            int res = real(handle);
+            int savedErrno = errno;
+            uint64_t closeMs = (spa_monotonic_ns() - closeStartNs) / UINT64_C(1000000);
+            if (wasMic2) {
+                LOG_WARN(LOG_MODULE,
+                         "audio capture: closed mic2_dio handle=%p reads=%llu "
+                         "zero_reads=%llu had_nonzero=%d close_ms=%llu result=%d",
+                         handle, (unsigned long long)mic2Reads,
+                         (unsigned long long)mic2ZeroReads, mic2NonZero,
+                         (unsigned long long)closeMs, res);
+            }
+            if (wasTel2) {
+                LOG_WARN(LOG_MODULE,
+                         "audio phone: closed tel2_dio_phone handle=%p close_ms=%llu result=%d",
+                         handle, (unsigned long long)closeMs, res);
+            }
             (void)mic2Reads;
             (void)mic2ZeroReads;
             (void)mic2NonZero;
+            (void)closeMs;
+            errno = savedErrno;
+            return res;
         }
+        return real(handle);
     }
-    if (!spa_pcm_tracked_handle(handle)) return real(handle);
     spa_pcm_io_lock();
     pthread_mutex_lock(&spa_pcm_sink.lock);
     isSink = handle && handle == spa_pcm_sink.handle;
@@ -8293,6 +9983,7 @@ HOOK_EXPORT int snd_pcm_close(snd_pcm_t *handle)
             spa_pcm_sink.detached = 0;
             spa_pcm_sink.expandedParams = 0;
             spa_pcm_sink.detachedNeedsPrepare = 0;
+            spa_pcm_sink.bufferedNeedsDiscard = 0;
             spa_pcm_sink.reclaimStage = SPA_PCM_RECLAIM_NONE;
             spa_pcm_sink.sourceChannels = 0;
             spa_pcm_sink.outputChannels = 0;
@@ -8565,59 +10256,131 @@ static void *spa103_parse_control_plist(void *request, const char *methodName,
     return plist;
 }
 
-/* Return 1 when all three keys exist. `valid` mirrors APSAudioTransportTime validity sufficiently
- * for this bridge: a non-zero media timescale is required for rate-1 anchors, while FLUSH may carry
- * an explicitly invalid triple and still be a well-formed request. */
+/* Match AirPlaySupport _APSAudioTransportTimeUtilsDecodeFromRequestResponseDictionary:
+ * iOS emits only the active variant — media time (valueKey, scaleKey with scale > 0) for
+ * type 2, or rtpKey in [0, UINT32_MAX] for type 1 — never both simultaneously.  If either
+ * media-time key is present, it takes precedence and an invalid scale <= 0 is rejected
+ * without falling back to rtpKey (so FLUSH with scale=0 still returns invalid). */
 static int spa103_read_transport_time(const void *dict, const char *rtpKey,
                                       const char *valueKey, const char *scaleKey,
                                       spa103_transport_time_t *out)
 {
     spa103_transport_time_t value;
+    int valState, scaleState;
 
     memset(&value, 0, sizeof(value));
-    if (!spa_cf_get_i64(dict, rtpKey, &value.rtpTime) ||
-        !spa_cf_get_i64(dict, valueKey, &value.mediaTimeValue) ||
-        !spa_cf_get_i64(dict, scaleKey, &value.mediaTimeScale))
-        return 0;
-    value.valid = value.mediaTimeScale != 0;
-    *out = value;
-    return 1;
+    valState = spa_cf_try_get_i64(dict, valueKey, &value.mediaTimeValue);
+    scaleState = spa_cf_try_get_i64(dict, scaleKey, &value.mediaTimeScale);
+    if (valState != 0 || scaleState != 0) {
+        if (valState != 1 || scaleState != 1 ||
+            value.mediaTimeScale <= 0 || value.mediaTimeScale > INT32_MAX)
+            return 0;
+        if (!spa_cf_get_i64(dict, rtpKey, &value.rtpTime) ||
+            (uint64_t)value.rtpTime > UINT32_MAX)
+            value.rtpTime = spa103_media_time_to_rtp(value.mediaTimeValue,
+                                                      value.mediaTimeScale);
+        value.valid = 1;
+        *out = value;
+        return 1;
+    }
+    if (spa_cf_get_i64(dict, rtpKey, &value.rtpTime) &&
+        (uint64_t)value.rtpTime <= UINT32_MAX) {
+        value.mediaTimeValue = 0;
+        value.mediaTimeScale = 0;
+        value.valid = 1;
+        *out = value;
+        return 1;
+    }
+    return 0;
 }
 
 /* Pioneer ConvertMediaTimeToSampleTime computes floor(mediaValue/mediaScale*sampleRate) modulo
  * 2^32. Live hardware closes this exactly: 46670057988423/1e9 at 48 kHz becomes 0x85862bdf, the
  * media-time value in the first APAP fixed header. Avoid floating point while preserving that
- * quotient/remainder result for the positive media timeline used by CarPlay. */
+ * quotient/remainder result across both positive and negative media timelines. */
 static int64_t spa103_media_time_to_rtp(int64_t mediaValue, int64_t mediaScale)
 {
     uint64_t whole, remainder, samples;
 
-    if (mediaValue < 0 || mediaScale <= 0) return 0;
+    if (mediaScale <= 0 || mediaScale > INT32_MAX) return 0;
+    if (mediaValue < 0) {
+        uint64_t mag = UINT64_C(0) - (uint64_t)mediaValue;
+        uint64_t s = (uint64_t)mediaScale;
+        uint64_t num;
+        whole = mag / s;
+        remainder = mag % s;
+        num = remainder * SPA_SR;
+        samples = whole * SPA_SR + num / s + (num % s != 0u ? 1u : 0u);
+        return (int64_t)(uint32_t)(0u - (uint32_t)samples);
+    }
     whole = (uint64_t)mediaValue / (uint64_t)mediaScale;
     remainder = (uint64_t)mediaValue % (uint64_t)mediaScale;
     samples = whole * SPA_SR + (remainder * SPA_SR) / (uint64_t)mediaScale;
     return (int64_t)(uint32_t)samples;
 }
 
-/* Apple's serializers omit an invalid RTP component.  Live iOS 27 FLUSHBUFFERED uses this
- * media-only form (flushUntilMediaTimeValue/Scale) and may omit the entire "from" boundary. */
-static int spa103_read_optional_rtp_transport_time(const void *dict, const char *rtpKey,
-                                                   const char *valueKey, const char *scaleKey,
-                                                   spa103_transport_time_t *out)
+/* Validate and decode one side (from or until) of a FLUSHBUFFERED plist.
+ * Returns 0 on valid/absent/explicit-zero-scale, -1 on any malformed component
+ * (non-integer field, out-of-range 24-bit seq or 32-bit RTP, half-present media
+ * time, or scale outside [1, INT32_MAX] other than explicit scale==0 with integer
+ * value). Never lets a malformed lower bound silently degrade into a prefix cut. */
+static int spa103_parse_flush_side(const void *dict,
+                                   const char *seqKey, const char *rtpKey,
+                                   const char *valueKey, const char *scaleKey,
+                                   int *haveSeqOut, int64_t *seqOut,
+                                   int *haveTimeOut, spa103_transport_time_t *timeOut,
+                                   int *zeroScaleOut)
 {
-    spa103_transport_time_t value;
+    int seqS, valS, scaleS, rtpS;
+    int64_t seq = 0, val = 0, scale = 0, rtp = 0;
 
-    memset(&value, 0, sizeof(value));
-    if (!spa_cf_get_i64(dict, valueKey, &value.mediaTimeValue) ||
-        !spa_cf_get_i64(dict, scaleKey, &value.mediaTimeScale) ||
-        value.mediaTimeScale == 0)
+    *haveSeqOut = 0;
+    *seqOut = 0;
+    *haveTimeOut = 0;
+    memset(timeOut, 0, sizeof(*timeOut));
+    *zeroScaleOut = 0;
+
+    seqS = spa_cf_try_get_strict_i64(dict, seqKey, &seq);
+    if (seqS == -1) return -1;
+    if (seqS == 1) {
+        if (seq < 0 || seq > INT64_C(0x00ffffff)) return -1;
+        *haveSeqOut = 1;
+        *seqOut = seq;
+    }
+
+    rtpS = spa_cf_try_get_strict_i64(dict, rtpKey, &rtp);
+    if (rtpS == -1) return -1;
+    if (rtpS == 1 && (rtp < 0 || (uint64_t)rtp > UINT32_MAX))
+        return -1;
+
+    valS = spa_cf_try_get_strict_i64(dict, valueKey, &val);
+    scaleS = spa_cf_try_get_strict_i64(dict, scaleKey, &scale);
+    if (valS != 0 || scaleS != 0) {
+        if (valS != 1 || scaleS != 1) return -1;
+        if (scale == 0) {
+            *zeroScaleOut = 1;
+            return 0;
+        }
+        if (scale < 0 || scale > INT32_MAX) return -1;
+        timeOut->mediaTimeValue = val;
+        timeOut->mediaTimeScale = scale;
+        if (rtpS == 1)
+            timeOut->rtpTime = rtp;
+        else
+            timeOut->rtpTime = spa103_media_time_to_rtp(val, scale);
+        timeOut->valid = 1;
+        *haveTimeOut = 1;
         return 0;
-    if (!spa_cf_get_i64(dict, rtpKey, &value.rtpTime))
-        value.rtpTime = spa103_media_time_to_rtp(value.mediaTimeValue,
-                                                  value.mediaTimeScale);
-    value.valid = 1;
-    *out = value;
-    return 1;
+    }
+
+    if (rtpS == 1) {
+        timeOut->rtpTime = rtp;
+        timeOut->mediaTimeValue = 0;
+        timeOut->mediaTimeScale = 0;
+        timeOut->valid = 1;
+        *haveTimeOut = 1;
+    }
+    return 0;
 }
 
 static int spa103_read_network_time(const void *dict, const char *prefix,
@@ -8641,13 +10404,16 @@ static int spa103_read_network_time(const void *dict, const char *prefix,
     return 1;
 }
 
+/* Emit only the active APSAudioTransportTime variant: iOS ignores rtpKey when media keys
+ * are present and rejects scale == 0 without falling back to rtpKey. */
 static int spa103_set_transport_time(void *dict, const char *rtpKey,
                                      const char *valueKey, const char *scaleKey,
                                      const spa103_transport_time_t *value)
 {
-    return spa103_response_set_i64(dict, rtpKey, value->rtpTime) ||
-           spa103_response_set_i64(dict, valueKey, value->mediaTimeValue) ||
-           spa103_response_set_i64(dict, scaleKey, value->mediaTimeScale) ? -1 : 0;
+    if (value->mediaTimeScale > 0)
+        return spa103_response_set_i64(dict, valueKey, value->mediaTimeValue) ||
+               spa103_response_set_i64(dict, scaleKey, value->mediaTimeScale) ? -1 : 0;
+    return spa103_response_set_i64(dict, rtpKey, (int64_t)(uint32_t)value->rtpTime) ? -1 : 0;
 }
 
 static int spa103_set_network_time(void *dict, const char *prefix,
@@ -8669,18 +10435,21 @@ static void spa103_make_fallback_network_time_at(spa103_network_time_t *value,
                                                  uint32_t leadMs)
 {
     struct timespec now;
-    uint64_t totalNs, fraction;
-    uint32_t ntpSeconds;
+    uint64_t totalNs, unixSeconds, fraction;
 
-    clock_gettime(CLOCK_REALTIME, &now);
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        now.tv_sec = 0;
+        now.tv_nsec = 0;
+    }
     totalNs = (uint64_t)now.tv_nsec + (uint64_t)leadMs * UINT64_C(1000000);
-    ntpSeconds = (uint32_t)((uint64_t)now.tv_sec + UINT64_C(2208988800) +
-                            totalNs / UINT64_C(1000000000));
-    fraction = ((totalNs % UINT64_C(1000000000)) << 32) / UINT64_C(1000000000);
+    /* AirTunesTime.secs is Unix seconds since 1970 (int32_t) and frac is 1/2^64
+     * (AirTunesClock.h:82-83, AirTunesClock.c:222), matching the live AirTunesClock path. */
+    unixSeconds = (uint64_t)now.tv_sec + totalNs / UINT64_C(1000000000);
+    fraction = (totalNs % UINT64_C(1000000000)) *
+               (UINT64_C(0xFFFFFFFFFFFFFFFF) / UINT64_C(1000000000));
     memset(value, 0, sizeof(*value));
     value->valid = 1;
-    /* Apple's receiver transports the NTP seconds field as a signed 32-bit integer in the plist. */
-    value->secs = (int64_t)(int32_t)ntpSeconds;
+    value->secs = (int64_t)(int32_t)(uint32_t)unixSeconds;
     value->frac = (int64_t)fraction;
 }
 
@@ -8749,12 +10518,21 @@ static int spa103_live_anchor_snapshot(uint32_t generation,
                                        spa103_transport_time_t *out,
                                        int *isLiveOut)
 {
-    int haveCommitted = 0, qsaDrained = 1, playing = 0;
-    uint32_t lastCommitted = 0, ringHeadRTP = 0;
+    int haveCommitted = 0, qsaDrained = 1, playing = 0, isApap = 0, apapSeedPruned = 0;
+    uint32_t lastCommitted = 0, currentPacketRTP = 0, availHeadRTP = 0;
     uint64_t lastCommitNs = 0, framesOut = 0;
-    size_t fill = 0;
-    int haveRingRTP = 0, haveLive = 0;
+    uint64_t qsaSpanTotal = 0;
+    uint32_t qsaSpanCount = 0;
+    struct {
+        uint32_t frames;
+        uint32_t startRTP;
+        uint8_t mediaValid;
+    } qsaSpans[32];
+    size_t fill = 0, cap = 0, offset = 0;
+    int haveAvailHead = 0, haveLive = 0;
     uint32_t liveRTP = 0;
+    spa103_transport_time_t apapSeed = { 0 };
+    const spa103_transport_time_t *effBase;
 
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
@@ -8767,23 +10545,130 @@ static int spa103_live_anchor_snapshot(uint32_t generation,
     }
     haveCommitted = spa103_render.haveCommittedRTP;
     lastCommitted = spa103_render.lastCommittedRTP;
+    currentPacketRTP = spa103_render.currentPacketRTP;
     lastCommitNs = spa103_render.lastCommitNs;
     qsaDrained = spa103_render.qsaDrained;
     framesOut = spa103_render.framesOut;
     fill = spa103_render.fill;
+    isApap = spa103_render.packetFormatAPAP;
+    apapSeed = spa103_render.apapSeed;
+    apapSeedPruned = spa103_render.apapSeedPruned;
     playing = spa_apap_lifecycle_playing(&spa103_render.lifecycle);
-    if (fill > 0 && spa103_render.ringRTP) {
-        ringHeadRTP = spa103_render.ringRTP[spa103_render.head];
-        haveRingRTP = 1;
+    qsaSpanCount = spa103_render.qsaSpanCount;
+    qsaSpanTotal = spa103_render.qsaSpanTotalFrames;
+    if (qsaSpanCount > 0u) {
+        const uint32_t kCap = (uint32_t)(sizeof(qsaSpans) / sizeof(qsaSpans[0]));
+        uint32_t si;
+        if (qsaSpanCount > kCap) qsaSpanCount = kCap;
+        for (si = 0; si < qsaSpanCount; si++) {
+            uint32_t src = (spa103_render.qsaSpanHead + si) % kCap;
+            qsaSpans[si].frames = spa103_render.qsaSpans[src].frames;
+            qsaSpans[si].startRTP = spa103_render.qsaSpans[src].startRTP;
+            qsaSpans[si].mediaValid = spa103_render.qsaSpans[src].mediaValid;
+        }
+    }
+    cap = spa103_ring_frames();
+    if (fill > 0 && spa103_render.ringRTP && cap > 0) {
+        for (offset = 0; offset < fill; offset++) {
+            size_t slot = (spa103_render.head + offset) % cap;
+            uint32_t pktRTP;
+            if (spa103_render.ringMediaValid && !spa103_render.ringMediaValid[slot])
+                continue;
+            pktRTP = spa103_render.ringRTP[slot];
+            if (spa103_render.ringSampleOffset) {
+                availHeadRTP = pktRTP + spa103_render.ringSampleOffset[slot];
+            } else if (haveCommitted && pktRTP == currentPacketRTP) {
+                availHeadRTP = lastCommitted;
+            } else {
+                availHeadRTP = pktRTP;
+            }
+            haveAvailHead = 1;
+            break;
+        }
+    }
+    if (!haveAvailHead && spa103_render.sessionDelayFrames > 0u &&
+        spa103_render.nativeClockFill > 0u) {
+        uint32_t D = spa103_render.sessionDelayFrames;
+        uint32_t dfill = spa103_render.nativeClockFill;
+        uint32_t k, start;
+        if (D > SPA_HEIGHT51_MAX_DELAY_FRAMES) D = SPA_HEIGHT51_MAX_DELAY_FRAMES;
+        if (dfill > D) dfill = D;
+        start = (spa103_render.nativeClockPos + D - dfill) % D;
+        for (k = 0; k < dfill; k++) {
+            uint32_t slot = (start + k) % D;
+            if (!spa103_render.delayTagPruned[slot] &&
+                spa103_render.delayLane[slot] != (uint8_t)SPA_DELAY_LANE_NONE) {
+                availHeadRTP = spa103_render.delayTagRtp[slot] +
+                               spa103_render.delayTagOffset[slot];
+                haveAvailHead = 1;
+                break;
+            }
+        }
+    }
+    if (!haveAvailHead && spa_apap_lifecycle_head_rtp(&spa103_render.lifecycle, &availHeadRTP)) {
+        haveAvailHead = 1;
     }
     pthread_mutex_unlock(&spa103_render.lock);
 
-    if (haveCommitted && framesOut > 0) {
-        if (futureFirstAvailable) {
+    if (futureFirstAvailable) {
+        if (haveAvailHead) {
+            liveRTP = availHeadRTP;
+            haveLive = 1;
+        } else if (haveCommitted && framesOut > 0) {
             liveRTP = lastCommitted;
+            haveLive = 1;
+        }
+    } else if (haveCommitted && framesOut > 0) {
+        uint64_t qsaMax = (uint64_t)SPA_PCM_SINK_MIN_FRAGS * SPA_PCM_SINK_PERIOD_FRAMES;
+        if (qsaDrained) {
+            liveRTP = lastCommitted;
+            haveLive = 1;
+        } else if (qsaSpanCount > 0u && qsaSpanTotal > 0u) {
+            uint64_t elapsedFrames = 0u;
+            uint64_t rem, skip, acc = 0u;
+            uint32_t si;
+            if (playing && lastCommitNs > 0) {
+                uint64_t nowNs = spa_monotonic_ns();
+                uint64_t dtNs = nowNs > lastCommitNs ? (nowNs - lastCommitNs) : 0u;
+                elapsedFrames = (dtNs * SPA_SR) / UINT64_C(1000000000);
+            }
+            rem = qsaSpanTotal > elapsedFrames ? (qsaSpanTotal - elapsedFrames) : 0u;
+            if (rem == 0u) {
+                liveRTP = lastCommitted;
+                haveLive = 1;
+            } else {
+                skip = qsaSpanTotal - rem;
+                for (si = 0; si < qsaSpanCount; si++) {
+                    if (skip < acc + qsaSpans[si].frames) {
+                        uint32_t inSpan = (uint32_t)(skip - acc);
+                        if (qsaSpans[si].mediaValid) {
+                            liveRTP = qsaSpans[si].startRTP + inSpan;
+                            haveLive = 1;
+                        } else {
+                            uint32_t sj;
+                            for (sj = si + 1u; sj < qsaSpanCount; sj++) {
+                                if (qsaSpans[sj].mediaValid) {
+                                    liveRTP = qsaSpans[sj].startRTP;
+                                    haveLive = 1;
+                                    break;
+                                }
+                            }
+                            if (!haveLive) {
+                                liveRTP = lastCommitted;
+                                haveLive = 1;
+                            }
+                        }
+                        break;
+                    }
+                    acc += qsaSpans[si].frames;
+                }
+                if (!haveLive) {
+                    liveRTP = lastCommitted;
+                    haveLive = 1;
+                }
+            }
         } else {
-            uint64_t qsaMax = (uint64_t)SPA_PCM_SINK_MIN_FRAGS * SPA_PCM_SINK_PERIOD_FRAMES;
-            uint64_t qsaFrames = qsaDrained ? 0u : (framesOut < qsaMax ? framesOut : qsaMax);
+            uint64_t qsaFrames = framesOut < qsaMax ? framesOut : qsaMax;
             if (playing && qsaFrames > 0 && lastCommitNs > 0) {
                 uint64_t nowNs = spa_monotonic_ns();
                 uint64_t dtNs = nowNs > lastCommitNs ? (nowNs - lastCommitNs) : 0u;
@@ -8791,16 +10676,45 @@ static int spa103_live_anchor_snapshot(uint32_t generation,
                 qsaFrames = qsaFrames > elapsedFrames ? (qsaFrames - elapsedFrames) : 0u;
             }
             liveRTP = lastCommitted - (uint32_t)qsaFrames;
+            haveLive = 1;
         }
-        haveLive = 1;
-    } else if (haveRingRTP) {
-        liveRTP = ringHeadRTP;
+    } else if (haveAvailHead) {
+        liveRTP = availHeadRTP;
         haveLive = 1;
     }
 
     if (!haveLive) {
         if (baseAnchor && baseAnchor->valid) {
+            if (isApap && baseAnchor->mediaTimeScale <= 0) {
+                /* APAP hoses reject type-1 RTP replies: normalize an RTP-only
+                 * prefix anchor into type 2 using apapSeed or 48 kHz scale. */
+                liveRTP = (uint32_t)baseAnchor->rtpTime;
+                out->valid = 1;
+                out->rtpTime = (int64_t)liveRTP;
+                if (apapSeed.valid && apapSeed.mediaTimeScale > 0) {
+                    int64_t delta = (int64_t)(int32_t)(liveRTP - (uint32_t)apapSeed.rtpTime);
+                    int64_t sec = delta / (int64_t)SPA_SR;
+                    int64_t rem = delta % (int64_t)SPA_SR;
+                    int64_t offset64 = sec * apapSeed.mediaTimeScale +
+                                       (rem * apapSeed.mediaTimeScale) / (int64_t)SPA_SR;
+                    if (offset64 > 0 && apapSeed.mediaTimeValue > INT64_MAX - offset64)
+                        out->mediaTimeValue = INT64_MAX;
+                    else if (offset64 < 0 && apapSeed.mediaTimeValue < INT64_MIN - offset64)
+                        out->mediaTimeValue = INT64_MIN;
+                    else
+                        out->mediaTimeValue = apapSeed.mediaTimeValue + offset64;
+                    out->mediaTimeScale = apapSeed.mediaTimeScale;
+                } else {
+                    out->mediaTimeValue = (int64_t)liveRTP;
+                    out->mediaTimeScale = SPA_SR;
+                }
+                return 1;
+            }
             *out = *baseAnchor;
+            return 1;
+        }
+        if (isApap && apapSeed.valid && !apapSeedPruned) {
+            *out = apapSeed;
             return 1;
         }
         return 0;
@@ -8808,17 +10722,34 @@ static int spa103_live_anchor_snapshot(uint32_t generation,
 
     out->valid = 1;
     out->rtpTime = (int64_t)(uint32_t)liveRTP;
-    if (baseAnchor && baseAnchor->valid && baseAnchor->mediaTimeScale > 0) {
-        int64_t delta = (int64_t)(int32_t)(liveRTP - (uint32_t)baseAnchor->rtpTime);
+    effBase = baseAnchor;
+    if (isApap && effBase && effBase->valid && effBase->mediaTimeScale <= 0)
+        effBase = 0;
+    if ((!effBase || !effBase->valid) && isApap && apapSeed.valid)
+        effBase = &apapSeed;
+    if (effBase && effBase->valid && effBase->mediaTimeScale > 0) {
+        int64_t delta = (int64_t)(int32_t)(liveRTP - (uint32_t)effBase->rtpTime);
         int64_t sec = delta / (int64_t)SPA_SR;
         int64_t rem = delta % (int64_t)SPA_SR;
-        out->mediaTimeValue = baseAnchor->mediaTimeValue +
-                              sec * baseAnchor->mediaTimeScale +
-                              (rem * baseAnchor->mediaTimeScale) / (int64_t)SPA_SR;
-        out->mediaTimeScale = baseAnchor->mediaTimeScale;
-    } else {
+        int64_t offset64 = sec * effBase->mediaTimeScale +
+                           (rem * effBase->mediaTimeScale) / (int64_t)SPA_SR;
+        if (offset64 > 0 && effBase->mediaTimeValue > INT64_MAX - offset64)
+            out->mediaTimeValue = INT64_MAX;
+        else if (offset64 < 0 && effBase->mediaTimeValue < INT64_MIN - offset64)
+            out->mediaTimeValue = INT64_MIN;
+        else
+            out->mediaTimeValue = effBase->mediaTimeValue + offset64;
+        out->mediaTimeScale = effBase->mediaTimeScale;
+    } else if (isApap) {
+        /* APAP hoses reject type-1 RTP replies in iOS hoseSBAR_getMediaTimeForRTPTime;
+         * stay type 2 even if no anchor or APAP packet seed has been recorded yet. */
         out->mediaTimeValue = (int64_t)(uint32_t)liveRTP;
         out->mediaTimeScale = SPA_SR;
+    } else {
+        /* Raw 32-bit RTP timestamp without a media-time anchor: stay type 1 (RTP)
+         * so iOS keeps RTP rollover/epoch translation instead of treating it as CMTime. */
+        out->mediaTimeValue = 0;
+        out->mediaTimeScale = 0;
     }
     if (isLiveOut) *isLiveOut = 1;
     return 1;
@@ -8852,6 +10783,16 @@ enum spa103_control_method {
     SPA103_CONTROL_SET_RATE_ANCHOR,
     SPA103_CONTROL_FLUSH
 };
+
+/* Under spa103_lock, after checking the active generation. Invalidate
+ * buffered Playing once, on pause or on teardown without a prior pause.
+ * A late selective teardown must preserve a new realtime Playing event. */
+static void spa103_set_receiver_rate_locked(int64_t rate)
+{
+    if (spa103_receiver.rate == 1 && rate == 0)
+        spa_rt_clear_playback();
+    spa103_receiver.rate = rate;
+}
 
 static int spa103_process_buffered_control(void *connection, void *request,
                                            enum spa103_control_method method,
@@ -8905,18 +10846,23 @@ static int spa103_process_buffered_control(void *connection, void *request,
 
     switch (method) {
         case SPA103_CONTROL_SET_RATE_ANCHOR:
+            {
+            int haveAnchor = 0, haveFirstAudible = 0, haveNetworkTime = 0;
             if (rate == 1) {
                 /* A resume that we cannot fully parse must still resume.  Rejecting it with 400
                  * leaves `playing` at zero and the session silent until the user presses pause
                  * and play, which is exactly the "sometimes no sound after changing track"
                  * symptom: the anchor only positions the timeline, while audibility depends on
                  * nothing but the rate.  Take what parsed, note what did not, and play. */
-                if (!spa103_read_transport_time(params, "rtpTime", "mediaTimeValue",
-                                                "mediaTimeScale", &anchor) || !anchor.valid ||
-                    !spa103_read_transport_time(params, "firstAudibleRTPTime",
-                                                "firstAudibleMediaTimeValue",
-                                                "firstAudibleMediaTimeScale", &firstAudible) ||
-                    !spa103_read_network_time(params, "networkTime", &networkTime))
+                haveAnchor = spa103_read_transport_time(params, "rtpTime",
+                                                        "mediaTimeValue",
+                                                        "mediaTimeScale", &anchor);
+                haveFirstAudible = spa103_read_transport_time(
+                    params, "firstAudibleRTPTime", "firstAudibleMediaTimeValue",
+                    "firstAudibleMediaTimeScale", &firstAudible);
+                haveNetworkTime = spa103_read_network_time(params, "networkTime",
+                                                           &networkTime);
+                if (!haveAnchor || !haveFirstAudible || !haveNetworkTime)
                     LOG_WARN(LOG_MODULE,
                              "buffer103: %s[%u] rate=1 with an incomplete anchor "
                              "(anchor=%d firstAudible=%d networkTime=%d); resuming anyway",
@@ -8928,11 +10874,11 @@ static int spa103_process_buffered_control(void *connection, void *request,
                 spa103_receiver.sequence == sequence &&
                 spa103_receiver.generation == generation) {
                 current = 1;
-                spa103_receiver.rate = rate;
+                spa103_set_receiver_rate_locked(rate);
                 if (rate == 1) {
-                    spa103_receiver.anchor = anchor;
-                    spa103_receiver.firstAudible = firstAudible;
-                    spa103_receiver.networkTime = networkTime;
+                    if (haveAnchor) spa103_receiver.anchor = anchor;
+                    if (haveFirstAudible) spa103_receiver.firstAudible = firstAudible;
+                    if (haveNetworkTime) spa103_receiver.networkTime = networkTime;
                 }
             }
             pthread_mutex_unlock(&spa103_lock);
@@ -8952,15 +10898,15 @@ static int spa103_process_buffered_control(void *connection, void *request,
                                                 &firstAvail, &liveOk) &&
                     firstAvail.valid) {
                     response = cfa_dictm(0, 0, cfa_dk_cb, cfa_dv_cb);
-                    if (response &&
-                        spa103_set_transport_time(response, "rtpTime",
-                                                  "mediaTimeValue",
-                                                  "mediaTimeScale",
+                    if (!response ||
+                        spa103_set_transport_time(response, "firstAvailableSampleTS",
+                                                  "firstAvailableMediaTimeValue",
+                                                  "firstAvailableMediaTimeScale",
                                                   &firstAvail) != 0) {
-                        cfa_rel(response);
-                        response = 0;
+                        status = 500;
+                        goto done;
                     }
-                    if (response) anchor = firstAvail;
+                    anchor = firstAvail;
                 }
             }
             LOG_WARN(LOG_MODULE,
@@ -8971,11 +10917,12 @@ static int spa103_process_buffered_control(void *connection, void *request,
                      (long long)anchor.mediaTimeScale, (long long)firstAudible.rtpTime,
                      (long long)networkTime.timelineID);
             /* Apple's receiver sends an empty 200 on rate=1 and firstAvailable on rate=0. */
+            }
             break;
 
         case SPA103_CONTROL_SET_RATE:
             {
-                int haveInputAnchor = 0, isLive = 0;
+                int haveInputAnchor = 0, isLive = 0, isApap = 0;
                 uint32_t leadMs = 0;
                 spa103_transport_time_t baseAnchor = { 0 };
                 void *sessionPtr = 0;
@@ -8985,17 +10932,12 @@ static int spa103_process_buffered_control(void *connection, void *request,
                      * CFDictionaryGetAudioTransportTime accepts that valid media-time form with an
                      * absent RTP component; its sender-side serializer omits invalid rtpTime.
                      * As above: an unparseable anchor is not a reason to refuse to play. */
-                    if (spa_cf_get_i64(params, "mediaTimeValue", &anchor.mediaTimeValue) &&
-                        spa_cf_get_i64(params, "mediaTimeScale", &anchor.mediaTimeScale) &&
-                        anchor.mediaTimeScale != 0) {
-                        if (!spa_cf_get_i64(params, "rtpTime", &anchor.rtpTime))
-                            anchor.rtpTime = spa103_media_time_to_rtp(anchor.mediaTimeValue,
-                                                                       anchor.mediaTimeScale);
-                        anchor.valid = 1;
+                    if (spa103_read_transport_time(params, "rtpTime", "mediaTimeValue",
+                                                   "mediaTimeScale", &anchor)) {
                         haveInputAnchor = 1;
                     } else {
                         LOG_WARN(LOG_MODULE,
-                                 "buffer103: %s[%u] rate=1 without a usable media time; "
+                                 "buffer103: %s[%u] rate=1 without a usable transport time; "
                                  "resuming anyway", methodName, (unsigned)requestNumber);
                     }
                 }
@@ -9005,7 +10947,8 @@ static int spa103_process_buffered_control(void *connection, void *request,
                     spa103_receiver.generation == generation) {
                     current = 1;
                     sessionPtr = spa103_receiver.session;
-                    spa103_receiver.rate = rate;
+                    isApap = spa103_receiver.packetFormatAPAP;
+                    spa103_set_receiver_rate_locked(rate);
                     if (rate == 1 && haveInputAnchor) spa103_receiver.anchor = anchor;
                     baseAnchor = spa103_receiver.anchor;
                 }
@@ -9023,7 +10966,7 @@ static int spa103_process_buffered_control(void *connection, void *request,
                 }
                 if (!anchor.valid) {
                     anchor.valid = 1;
-                    anchor.mediaTimeScale = SPA_SR;
+                    if (isApap) anchor.mediaTimeScale = SPA_SR;
                 }
                 if (!spa103_get_session_network_time_at(sessionPtr, &networkTime, leadMs)) {
                     pthread_mutex_lock(&spa103_lock);
@@ -9061,7 +11004,7 @@ static int spa103_process_buffered_control(void *connection, void *request,
             {
                 spa103_transport_time_t baseAnchor = { 0 };
                 void *sessionPtr = 0;
-                int isLive = 0;
+                int isLive = 0, isApap = 0;
 
                 pthread_mutex_lock(&spa103_lock);
                 if (spa103_receiver.session && !spa103_receiver.stop &&
@@ -9069,6 +11012,7 @@ static int spa103_process_buffered_control(void *connection, void *request,
                     spa103_receiver.generation == generation) {
                     current = 1;
                     sessionPtr = spa103_receiver.session;
+                    isApap = spa103_receiver.packetFormatAPAP;
                     baseAnchor = spa103_receiver.anchor;
                 }
                 pthread_mutex_unlock(&spa103_lock);
@@ -9078,7 +11022,7 @@ static int spa103_process_buffered_control(void *connection, void *request,
                                                   &anchor, &isLive);
                 if (!anchor.valid) {
                     anchor.valid = 1;
-                    anchor.mediaTimeScale = SPA_SR;
+                    if (isApap) anchor.mediaTimeScale = SPA_SR;
                 }
                 if (!spa103_get_session_network_time_at(
                         sessionPtr, &networkTime,
@@ -9116,38 +11060,43 @@ static int spa103_process_buffered_control(void *connection, void *request,
             break;
 
         case SPA103_CONTROL_FLUSH:
-            haveFromSeq = spa_cf_get_i64(params, "flushFromSeq", &fromSeq);
-            haveUntilSeq = spa_cf_get_i64(params, "flushUntilSeq", &untilSeq);
-            haveFromTime = spa103_read_optional_rtp_transport_time(
-                params, "flushFromTS", "flushFromMediaTimeValue",
-                "flushFromMediaTimeScale", &fromTime);
-            haveUntilTime = spa103_read_optional_rtp_transport_time(
-                params, "flushUntilTS", "flushUntilMediaTimeValue",
-                "flushUntilMediaTimeScale", &untilTime);
-            /* At least one boundary must be present. Each side and each sequence/RTP component
-             * is optional; the live pause path carries only untilSeq + until media time. */
-            if ((!haveFromSeq && !haveFromTime) && (!haveUntilSeq && !haveUntilTime)) {
-                int64_t scale;
-
-                /* Boundaries that are present but invalid (media timescale 0)
-                 * are a well-formed flush of nothing: acknowledge it. */
-                if (spa_cf_get_i64(params, "flushFromMediaTimeScale", &scale) ||
-                    spa_cf_get_i64(params, "flushUntilMediaTimeScale", &scale)) {
-                    LOG_WARN(LOG_MODULE,
-                             "buffer103: %s[%u] carries only invalid boundaries; "
-                             "acknowledged, nothing flushed",
-                             methodName, (unsigned)requestNumber);
+            {
+                int fromZeroScale = 0, untilZeroScale = 0;
+                if (spa103_parse_flush_side(
+                        params, "flushFromSeq", "flushFromTS",
+                        "flushFromMediaTimeValue", "flushFromMediaTimeScale",
+                        &haveFromSeq, &fromSeq, &haveFromTime, &fromTime,
+                        &fromZeroScale) != 0 ||
+                    spa103_parse_flush_side(
+                        params, "flushUntilSeq", "flushUntilTS",
+                        "flushUntilMediaTimeValue", "flushUntilMediaTimeScale",
+                        &haveUntilSeq, &untilSeq, &haveUntilTime, &untilTime,
+                        &untilZeroScale) != 0) {
+                    status = 400;
                     goto done;
                 }
-                status = 400;
-                goto done;
+                /* At least one boundary must be present. Each side and each sequence/RTP
+                 * component is optional; the live pause path carries only untilSeq +
+                 * until media time.  Boundaries that are present with explicit media
+                 * timescale 0 (and no malformed fields on either side) are a well-formed
+                 * flush of nothing: acknowledge it. */
+                if ((!haveFromSeq && !haveFromTime) && (!haveUntilSeq && !haveUntilTime)) {
+                    if (fromZeroScale || untilZeroScale) {
+                        LOG_WARN(LOG_MODULE,
+                                 "buffer103: %s[%u] carries only invalid boundaries; "
+                                 "acknowledged, nothing flushed",
+                                 methodName, (unsigned)requestNumber);
+                        goto done;
+                    }
+                    status = 400;
+                    goto done;
+                }
             }
             pthread_mutex_lock(&spa103_lock);
             if (spa103_receiver.session && !spa103_receiver.stop &&
                 spa103_receiver.sequence == sequence &&
                 spa103_receiver.generation == generation) {
                 current = 1;
-                if (haveUntilTime) spa103_receiver.anchor = untilTime;
             }
             pthread_mutex_unlock(&spa103_lock);
             if (!current) { stale = 1; goto done; }
@@ -9159,10 +11108,29 @@ static int spa103_process_buffered_control(void *connection, void *request,
             flushRange.from_rtp = (uint32_t)fromTime.rtpTime;
             flushRange.have_until_rtp = haveUntilTime;
             flushRange.until_rtp = (uint32_t)untilTime.rtpTime;
-            if (!spa103_render_flush(generation, &flushRange)) {
-                stale = 1;
-                goto done;
+            {
+                int flushRc = spa103_render_flush(generation, &flushRange);
+                if (flushRc < 0) {
+                    status = 500;
+                    goto done;
+                }
+                if (flushRc == 0) {
+                    stale = 1;
+                    goto done;
+                }
             }
+            pthread_mutex_lock(&spa103_lock);
+            if (spa103_receiver.session && !spa103_receiver.stop &&
+                spa103_receiver.sequence == sequence &&
+                spa103_receiver.generation == generation) {
+                if (!haveFromSeq && !haveFromTime) {
+                    if (haveUntilTime)
+                        spa103_receiver.anchor = untilTime;
+                    else
+                        memset(&spa103_receiver.anchor, 0, sizeof(spa103_receiver.anchor));
+                }
+            }
+            pthread_mutex_unlock(&spa103_lock);
             response = cfa_dictm(0, 0, cfa_dk_cb, cfa_dv_cb);
             if (!response) {
                 status = 500;
@@ -9403,7 +11371,6 @@ static int spa103_install_buffered_dispatcher(void)
         goto done;
     }
     if (*callbackSlot != (void *)(imageBase + profile->httpProcessVA)) {
-#if HOOK_WIRELESS
         /* Keep pairing/authentication and SETUP normalization outermost.
          * This framework API accepts only its own router with this exact
          * fingerprinted stock fallback. Never wrap an unknown callback. */
@@ -9415,7 +11382,6 @@ static int spa103_install_buffered_dispatcher(void)
             installed=1;
             goto done;
         }
-#endif
         LOG_ERROR(LOG_MODULE,
                   "buffer103: HTTPServer request slot mismatch actual=%p expected=%p; refusing patch",
                   *callbackSlot, (void *)(imageBase + profile->httpProcessVA));
@@ -9518,17 +11484,6 @@ static int spa103_resolve(void)
     return 1;
 }
 
-static void spa103_deadline_after_ms(struct timespec *deadline, int milliseconds)
-{
-    clock_gettime(CLOCK_REALTIME, deadline);
-    deadline->tv_sec += milliseconds / 1000;
-    deadline->tv_nsec += (long)(milliseconds % 1000) * 1000000L;
-    if (deadline->tv_nsec >= 1000000000L) {
-        deadline->tv_sec++;
-        deadline->tv_nsec -= 1000000000L;
-    }
-}
-
 static int spa103_add_response_stream(void *response, void *streamDesc)
 {
     void *key, *streams;
@@ -9554,11 +11509,12 @@ static int spa103_add_response_stream(void *response, void *streamDesc)
 
 static int spa103_response_set_i64(void *responseDesc, const char *name, int64_t value)
 {
+    int err;
     void *key = cfa_str(0, name, SPA_CFENC_UTF8);
     if (!key) return -1;
-    cfa_dictseti(responseDesc, key, value);
+    err = cfa_dictseti(responseDesc, key, value);
     cfa_rel(key);
-    return 0;
+    return err ? -1 : 0;
 }
 
 static int spa103_audio_buffer_size(const void *requestStream)
@@ -9659,6 +11615,8 @@ static void *spa103_thread_main(void *opaque)
     int prefixLogged = 0;
     int queueSaturationReported = 0;
     int failedTransport = 0;
+    uint64_t apapLastRxNs = 0;
+    int apapStallWarned = 0;
     free(arg);
 
     /* This thread becomes the physical QSA writer after stock type-100 is
@@ -9758,6 +11716,7 @@ static void *spa103_thread_main(void *opaque)
         ssize_t n;
         size_t want = sizeof(buffer);
         size_t pumpPending = 0;
+        int apapPlaying = 0;
 
         if (!isControl) {
             int playing = 0, saturated = 0;
@@ -9765,6 +11724,7 @@ static void *spa103_thread_main(void *opaque)
             size_t queuedPackets = 0;
             int haveQueue = spa103_render_queue_state(
                 &playing, &queuedPackets, 0, &saturated);
+            apapPlaying = playing;
 
             if (playing && haveQueue) {
                 int drainResult = spa103_render_drain_one_queued();
@@ -9828,6 +11788,17 @@ static void *spa103_thread_main(void *opaque)
                     spa103_pump_idle_wait();
                 continue;
             }
+            if (!detached && !spa103_render_stock_should_read()) {
+                /* Stock QSA (or a temporarily preempted/cold route) owns
+                 * playback and the decoded ring is already at high water.
+                 * Apply TCP backpressure instead of decoding ahead into a full
+                 * ring, retry cold bootstrap, and yield briefly so a prefix
+                 * FLUSH, detached handoff, or stock drain resumes reads within
+                 * ~1 ms. */
+                (void)spa_pcm_sink_bootstrap_buffered();
+                spa103_pump_idle_wait();
+                continue;
+            }
             pollTimeoutMs = spa_pcm_pump_poll_timeout_ms(
                 detached, pumpPending, SPA_PCM_SINK_PERIOD_FRAMES, 100);
         }
@@ -9842,6 +11813,19 @@ static void *spa103_thread_main(void *opaque)
         if (pollResult == 0 ||
             !(pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
             if (!isControl) {
+                if (apapPlaying && apapLastRxNs && !apapStallWarned) {
+                    uint64_t gapMs = (spa_monotonic_ns() - apapLastRxNs) / UINT64_C(1000000);
+                    if (gapMs >= 1500u) {
+                        apapStallWarned = 1;
+                        LOG_WARN(LOG_MODULE,
+                                 "buffer103: APAP recv stalled %llu ms while playing (pending=%u total=%llu)",
+                                 (unsigned long long)gapMs, (unsigned)pumpPending,
+                                 (unsigned long long)total);
+                    }
+                } else if (!apapPlaying) {
+                    apapLastRxNs = 0;
+                    apapStallWarned = 0;
+                }
                 (void)spa_pcm_sink_bootstrap_buffered();
                 spa_pcm_sink_write_one_detached_period();
             }
@@ -9856,6 +11840,17 @@ static void *spa103_thread_main(void *opaque)
         n = read(fd, buffer, want);
         if (n > 0) {
             size_t keep;
+            if (!isControl) {
+                uint64_t nowRxNs = spa_monotonic_ns();
+                if (apapStallWarned && apapLastRxNs) {
+                    LOG_WARN(LOG_MODULE,
+                             "buffer103: APAP recv resumed after %llu ms (bytes=%zd)",
+                             (unsigned long long)((nowRxNs - apapLastRxNs) / UINT64_C(1000000)),
+                             n);
+                }
+                apapLastRxNs = nowRxNs;
+                apapStallWarned = 0;
+            }
             total += (uint64_t)n;
             if (diagnostics &&
                 !prefixLogged && prefixSize < sizeof(prefix)) {
@@ -9897,6 +11892,7 @@ static void *spa103_thread_main(void *opaque)
 
                     {
                         struct timespec pace = { 0, SPA_103_APAP_FRAME_NS };
+                        int droppedByFlush = 0;
                         apapFrames++;
 
 #if ENABLE_STATE_TRACE
@@ -9923,7 +11919,8 @@ static void *spa103_thread_main(void *opaque)
                         if (frame && frameLength) {
                             if (spa103_receive_frame(
                                     frame, frameLength, queuePlaintext,
-                                    SPA_103_APAP_MAX_FRAME) < 0) {
+                                    SPA_103_APAP_MAX_FRAME,
+                                    &droppedByFlush) < 0) {
                                 framingFailed = 1;
                                 break;
                             }
@@ -9940,19 +11937,19 @@ static void *spa103_thread_main(void *opaque)
                         }
 #endif
 
-                        /* Apple's buffered hose queues 32 packages and then suspends network
-                         * reads until playback consumes one.  Real consumption is the
-                         * backpressure now: spa103_render_backpressure() is false only while a
-                         * sink is actually draining the decoded ring, so with decoding off or
-                         * unconsumed this is the same unconditional one-package-per-1024/48k
-                         * pace the capture-only build used, and the receiver still never
-                         * advertises 21 MB and swallows a hundred seconds of audio in four and a
-                         * half. */
+                        /* Active running playback is already backpressured at
+                         * the top of the loop by the decoded ring high-water
+                         * gate (both detached and stock-owned).  Keep the
+                         * per-packet sleep only for fallback states (paused
+                         * compressed-queue ingestion or capture/probe without a
+                         * running decoder), and bypass it only when THIS exact
+                         * packet was discarded by FLUSHBUFFERED -- never merely
+                         * because a future bounded flush window is pending. */
                         if (apapFrames >= SPA_103_APAP_PREFILL_FRAMES &&
                             spa_pcm_source_should_pace(
-                                spa103_render_backpressure(),
+                                spa103_render_fallback_pace(),
                                 spa_pcm_sink_detached_pending(0),
-                                spa103_render_flush_pending())) {
+                                droppedByFlush)) {
                             while (nanosleep(&pace, &pace) != 0 && errno == EINTR) {}
                         }
                     }
@@ -10105,6 +12102,7 @@ static int spa103_stop_receiver_checked(void *session, int anySession,
     }
     spa103_receiver.joining = 1;
     generation = spa103_receiver.generation;
+    __atomic_store_n(&spa103_render_stopping, 1, __ATOMIC_RELEASE);
     spa103_receiver.stop = 1;
     clientSock = spa103_receiver.clientSock;
     controlClientSock = spa103_receiver.controlClientSock;
@@ -10128,26 +12126,19 @@ static int spa103_stop_receiver_checked(void *session, int anySession,
         controlCreated, &spa103_receiver.controlThreadExited, &deadline);
     if (spa_receiver_workers_alive(created, spa103_receiver.threadExited,
                                     controlCreated, spa103_receiver.controlThreadExited)) {
-        spa103_receiver.joining = 0;
-        pthread_cond_broadcast(&spa103_cond);
         pthread_mutex_unlock(&spa103_lock);
         STATE_TRACE("BUFFERED_STOP_TIMEOUT", "generation=%u result=%d quarantined=1",
                     (unsigned)generation, waitResult);
-        /* The quarantine is for the workers and their memory, not for the
-         * media rail.  `stopping` used to stay set here, and since only a
-         * completed join cleared it, every later write to mpl5_dio_ent --
-         * realtime music and alerts (ringtone, alarm) -- was cancelled until
-         * some later 103 SETUP or teardown happened to succeed.  Park the
-         * buffered timeline so a stock writer stops treating the stuck ring
-         * as the media owner (it would play its remainder, then silence),
-         * then release the rail.  The stuck worker sees stop=1 and exits at
-         * its next pass without writing. */
-        pthread_mutex_lock(&spa103_render.lock);
-        spa_apap_lifecycle_set_rate(&spa103_render.lifecycle, 0);
-        pthread_mutex_unlock(&spa103_render.lock);
+        /* Never wait for render.lock here. Stock realtime and alerts can use
+         * the rail without reading the quarantined ring. Keep joining set
+         * until the rail has been released so a retry cannot race this stop. */
         pthread_mutex_lock(&spa_pcm_sink.lock);
         spa_pcm_sink.transport.stopping = 0;
         pthread_mutex_unlock(&spa_pcm_sink.lock);
+        pthread_mutex_lock(&spa103_lock);
+        spa103_receiver.joining = 0;
+        pthread_cond_broadcast(&spa103_cond);
+        pthread_mutex_unlock(&spa103_lock);
         LOG_WARN(LOG_MODULE,
                  "buffer103: receiver stop timed out (generation %u); workers quarantined, "
                  "media rail released", (unsigned)generation);
@@ -10198,6 +12189,7 @@ static int spa103_stop_receiver_checked(void *session, int anySession,
     spa_feedback_forget(session, anySession);
     /* No stale decoder, ring or key survives into the next CarPlay generation. */
     spa103_render_stop();
+    __atomic_store_n(&spa103_render_stopping, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&spa_pcm_sink.lock);
     spa_pcm_sink.transport.stopping = 0;
     /* The failure latch protects a 103 timeline the phone still believes in.
@@ -10241,6 +12233,28 @@ int64_t spa_audio_reported_output_latency_us(void)
     return spa_audio_requested_output_channels() != 0
         ? SPA_103_OUTPUT_LATENCY_US
         : SPA_STOCK_OUTPUT_LATENCY_US;
+}
+
+/* Configured downstream latency for realtime media (QSA + CSD, plus SCENE
+ * 1024-frame STFT FIFO for widened 48 kHz stereo). Evaluated from startup
+ * policy before snd_pcm_plugin_params/spa_rt_upmix_start; returns 0 when
+ * AUDIO_REPORT_EXTRA_LATENCY_ONLY=1 so it doubles as a rollback switch. */
+unsigned spa_audio_realtime_output_latency_ms(unsigned rate, unsigned channels)
+{
+    const spa_audio_config_t *config;
+    unsigned ms;
+
+    if (!spa103_report_real_latency_enabled()) return 0u;
+    config = spa_audio_config();
+    if (rate == SPA_SR && config->realtimePCM) {
+        ms = (unsigned)((SPA_103_OUTPUT_LATENCY_US + 500) / 1000);
+        if (channels == 2u && config->realtimeUpmix &&
+            config->stereoUpmixBackend == SPA_STEREO_UPMIX_SCENE) {
+            ms += (unsigned)((SPA_SCENE_LATENCY_FRAMES * 1000u + SCENE_SR / 2u) / SCENE_SR);
+        }
+        return ms;
+    }
+    return (unsigned)((SPA_STOCK_OUTPUT_LATENCY_US + 500) / 1000);
 }
 
 static int64_t spa103_upmix_extra_latency_ms(const char **backendName)
@@ -10391,10 +12405,11 @@ static int spa_setup_buffered_receiver(void *session, void *request, void *respo
     pthread_mutex_lock(&spa_pcm_sink.lock);
     spa_media_transport_setup(&spa_pcm_sink.transport);
     pthread_mutex_unlock(&spa_pcm_sink.lock);
-    spa103_render_start(generation, formatIndex, haveKey, packetFormatAPAP,
-                        (size_t)audioBufferSize,
-                        haveSoundCheckTarget, soundCheckMediaKind,
-                        soundCheckTargetDb);
+    err = spa103_render_start(generation, formatIndex, haveKey, packetFormatAPAP,
+                              (size_t)audioBufferSize,
+                              haveSoundCheckTarget, soundCheckMediaKind,
+                              soundCheckTargetDb);
+    if (err != 0) goto fail;
     latencyMs = spa103_total_arrival_to_render_latency_ms(&upmixName);
 
     pthread_mutex_lock(&spa103_lock);
@@ -10525,6 +12540,7 @@ static void spa_teardown_buffered_receiver(void *session, void *request)
         pthread_mutex_lock(&spa103_lock);
         if (spa103_setup_session == session) spa103_setup_valid = 0;
         if (spa103_receiver.session == session) {
+            spa103_set_receiver_rate_locked(0);
             spa103_receiver.stop = 1;
             spa103_deadline_after_ms(&deadline, SPA_103_TEARDOWN_WAIT_MS);
             while (spa103_receiver.settingUp && !waitResult)
@@ -10571,7 +12587,7 @@ static void spa_append_audio_latency(void *arr, int64_t streamType, const char *
     if (dict && (streamType < 0 || kType) &&
         (!audioType || kAudioType) && kInLat && kOutLat) {
         if (kType) cfa_dictseti(dict, kType, streamType);
-        if (kAudioType) cfa_dictsetc(dict, kAudioType, audioType, -1);
+        if (kAudioType) cfa_dictsetc(dict, kAudioType, audioType, SIZE_MAX);
         cfa_dictseti(dict, kInLat, inUs);
         cfa_dictseti(dict, kOutLat, outUs);
         cfa_arrapp(arr, dict);
@@ -10605,7 +12621,7 @@ static void spa_augment_audio_latencies(void *result)
     }
     if (widened || offer103) {
         LOG_INFO(LOG_MODULE,
-                 "/info audioLatencies: media100=%lldus type103=%lldus (now %ld entries)",
+                 "/info audioLatencies: media100=%lldus type103=%lldus (now %d entries)",
                  (long long)(widened ? outUs : SPA_STOCK_OUTPUT_LATENCY_US),
                  (long long)(offer103 ? SPA_103_OUTPUT_LATENCY_US : 0),
                  cfa_arrcount(result));
@@ -10670,7 +12686,7 @@ HOOK_EXPORT void *AirPlayReceiverServerPlatformCopyProperty(void *server, int se
         int extraIndex = spa_probe103_extra_index(formatIndex);
 
         cfa_dictseti(dict, kType,      103);
-        cfa_dictsetc(dict, kAudioType, "media", -1);
+        cfa_dictsetc(dict, kAudioType, "media", SIZE_MAX);
         cfa_dictseti(dict, kOut,       legacyMask);
 
         if (cfnum) {
@@ -10688,19 +12704,19 @@ HOOK_EXPORT void *AirPlayReceiverServerPlatformCopyProperty(void *server, int se
                 LOG_INFO(LOG_MODULE,
                          "probe103: /info audioFormats += {type:103, audioType:media, "
                          "audioOutputFormats:%#x, audioOutputFormatsExtended:[%d,%d,%d]} "
-                         "(Atmos 5.1.2 + 5.1 + AAC bridge; now %ld entries)",
+                         "(Atmos 5.1.2 + 5.1 + AAC bridge; now %d entries)",
                          legacyMask, formatIndex, midIndex, extraIndex, cfa_arrcount(result));
             } else if (extraNum) {
                 LOG_INFO(LOG_MODULE,
                          "probe103: /info audioFormats += {type:103, audioType:media, "
                          "audioOutputFormats:%#x, audioOutputFormatsExtended:[%d,%d]} "
-                         "(experimental AAC bridge; now %ld entries)",
+                         "(experimental AAC bridge; now %d entries)",
                          legacyMask, formatIndex, extraIndex, cfa_arrcount(result));
             } else {
                 LOG_INFO(LOG_MODULE,
                          "probe103: /info audioFormats += {type:103, audioType:media, "
                          "audioOutputFormats:%#x, audioOutputFormatsExtended:[%d]} "
-                         "(now %ld entries)",
+                         "(now %d entries)",
                          legacyMask, formatIndex, cfa_arrcount(result));
             }
         } else {
@@ -10773,7 +12789,7 @@ static int spa_augment_setup_response(void *session, void *request, void *respon
         }
         if (spa_array_contains_string(cur, "mainBuffered")) {
             added = 1; /* already accepted by stock: preserve it without duplicating the token */
-        } else if (cfa_arrappc && cfa_arrappc(neg, "mainBuffered", -1) == 0) {
+        } else if (cfa_arrappc && cfa_arrappc(neg, "mainBuffered", SIZE_MAX) == 0) {
             added = 1;
         } else {
             void *s = cfa_str(0, "mainBuffered", SPA_CFENC_UTF8);
@@ -10961,13 +12977,18 @@ static void spa_on_control(hook_control_ctx_t *control)
     control->command_text[0] = '\0';
     if (spa_probe103() && spa_cf_resolve()) {
         if (!control->command || !cfa_strgetc ||
-            !cfa_strgetc(control->command, control->command_text, sizeof(control->command_text)))
+            !cfa_strgetc(control->command, control->command_text,
+                         (int)sizeof(control->command_text), SPA_CFENC_UTF8))
             snprintf(control->command_text, sizeof(control->command_text),
                      "<non-string:%p>", control->command);
 
         if (strcmp(control->command_text, "modesChanged") == 0 && control->params &&
             spa_cf_read_speech_recognizing(control->params, &recognizing)) {
             spa_pcm_sink_on_speech_mode(recognizing);
+        } else if (strcmp(control->command_text, "duckAudio") == 0 ||
+                   strcmp(control->command_text, "unduckAudio") == 0) {
+            LOG_WARN(LOG_MODULE, "audio control: %s session=%p",
+                     control->command_text, control->session);
         }
 
 #if ENABLE_AUDIO_DIAGNOSTICS
@@ -11139,6 +13160,9 @@ static int spa_request_has_103(void *request)
  * really sends rather than a guessed schema. */
 static void spa_on_setup_request(hook_setup_ctx_t *setup)
 {
+#if ENABLE_LOGGING
+    spa_log_audio_setup(setup->request, setup->sequence);
+#endif
     if (spa_request_has_103(setup->request)) {
         pthread_mutex_lock(&spa103_lock);
         spa103_setup_session = setup->session;
@@ -11198,12 +13222,23 @@ static void spa_capture_server_info_seam(void *session, void *info)
 
 static void spa_on_teardown(void *session, void *request, int reason)
 {
+    LOG_WARN(LOG_MODULE, "audio TEARDOWN scope=%s reason=%d",
+             request ? "stream" : "full", reason);
     STATE_TRACE("AUDIO_TEARDOWN",
                 "session=%p scope=%s reason=%d",
                 session, request ? "stream" : "full", reason);
     /* A live type-103 socket belongs to this session and must be stopped before
      * stock frees it, independent of altScreen and of the runtime marker. */
+    if (!request) spa_rt_clear_playback();
     spa_teardown_buffered_receiver(session, request);
+}
+
+static void spa_audio_on_state(hook_context_t *ctx, int event, void *data)
+{
+    (void)ctx;
+    (void)data;
+    if (event == HOOK_EVENT_IDENTIFY_START || event == HOOK_EVENT_DISCONNECT)
+        spa_rt_clear_playback();
 }
 
 /* Stop the type-103 receiver at process teardown.  Without this the receiver
@@ -11263,17 +13298,28 @@ static bool spa_audio_on_message(hook_context_t *ctx, const iap2_frame_t *frame)
     iap2_tlv_t group, attribute;
     size_t offset = 0;
 
-    if (ctx->direction != MSG_DIR_INCOMING || frame->msgid != IAP2_MSG_NOW_PLAYING_UPDATE)
+    int status = SPA_NP_UNKNOWN;
+    if (!ctx || !frame || ctx->direction != MSG_DIR_INCOMING ||
+        frame->msgid != IAP2_MSG_NOW_PLAYING_UPDATE || !frame->payload)
         return false;
     while (offset < frame->payload_len &&
            iap2_parse_tlv(frame->payload + offset, frame->payload_len - offset, &group)) {
         size_t at = 0;
 
         offset += group.len;
-        if (group.id != 0u) continue;   /* 0 = MediaItemAttributes */
+        if (group.id != 0u && group.id != 1u) continue;
         while (at < group.value_len &&
                iap2_parse_tlv(group.value + at, group.value_len - at, &attribute)) {
             at += attribute.len;
+            if (group.id == 1u) {
+                /* Partial updates (elapsed time, artwork) omit status. */
+                if (attribute.id == 0u) {
+                    if (attribute.value_len != 1u || attribute.value[0] > SPA_NP_SEEK_BACKWARD ||
+                        status != SPA_NP_UNKNOWN) return false;
+                    status = attribute.value[0];
+                }
+                continue;
+            }
             if (attribute.id == 0u && attribute.value_len == 8u) {
                 uint64_t item = 0;
                 unsigned i;
@@ -11287,6 +13333,19 @@ static bool spa_audio_on_message(hook_context_t *ctx, const iap2_frame_t *frame)
                 }
             }
         }
+        if (at != group.value_len) return false;
+    }
+    if (offset == frame->payload_len && status != SPA_NP_UNKNOWN &&
+        __atomic_exchange_n(&spa_rt_playback_status, status, __ATOMIC_ACQ_REL) != status) {
+        static const char *const kStatusNames[] = {
+            "stopped", "playing", "paused", "seek_fwd", "seek_bwd"
+        };
+        char player[MEDIA_NAV_BUNDLE_MAX] = { 0 };
+        const char *name = (status >= 0 && status <= SPA_NP_SEEK_BACKWARD) ?
+            kStatusNames[status] : "unknown";
+        media_nav_get_bundle_id(player, sizeof(player));
+        LOG_WARN(LOG_MODULE, "audio realtime: Now Playing status=%d (%s) app=%s",
+                 status, name, *player ? spa_log_token(player) : "<unknown>");
     }
     return false;                       /* stock keeps every message */
 }
@@ -11296,7 +13355,7 @@ static const uint16_t spa_audio_msg_filter[] = { IAP2_MSG_NOW_PLAYING_UPDATE };
 /* Audio is an AirPlay-side module: it needs the SETUP request before stock sees
  * it, the response after stock and again after every other module has merged
  * into it, the finished /info dictionary, and the session teardown.  The one
- * iAP2 message it reads is NowPlayingUpdate, for the SCENE track change above.
+ * iAP2 message it reads is NowPlayingUpdate, for playback and track changes.
  * AirPlayReceiverServerPlatformCopyProperty and the QSA writers stay
  * interposed in this file — each has exactly one consumer, so they need no
  * framework seam. */
@@ -11306,6 +13365,7 @@ const hook_module_def_t audio_module_def = {
     .msg_filter = spa_audio_msg_filter,
     .msg_filter_count = sizeof(spa_audio_msg_filter) / sizeof(spa_audio_msg_filter[0]),
     .on_message = spa_audio_on_message,
+    .on_state = spa_audio_on_state,
     .on_init = audio_init,
     .on_shutdown = audio_shutdown,
     .airplay = {

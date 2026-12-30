@@ -3,6 +3,7 @@
 #define ENABLE_LOGGING 0
 #include "../hook/wireless/media.h"
 #include <assert.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 static void *test_lookup(void *,const char *);
@@ -29,8 +30,11 @@ static struct {
     pthread_t pause_thread;
     int armed,paused,resume;
     int custom_init,last_native_latency;
+    unsigned plat_latency_ms,plat_calls,last_plat_rate,last_plat_channels;
     uint8_t incoming[1452],write_key[32];size_t incoming_len;
 } test={.lock=PTHREAD_MUTEX_INITIALIZER,.changed=PTHREAD_COND_INITIALIZER};
+unsigned spa_audio_realtime_output_latency_ms(unsigned rate, unsigned channels)
+{ test.plat_calls++; test.last_plat_rate=rate; test.last_plat_channels=channels; return test.plat_latency_ms; }
 static uint8_t native_session[6000],native_pcm[960*2];
 static uint8_t encoded[CP_AUDIO_AU_MAX];static unsigned encoded_len;
 static int16_t expected[960];
@@ -80,8 +84,8 @@ static void native_free(void *j)
     assert(j==jitter() || (test.custom_init && j==native_session+S_ALT+32));
     pthread_mutex_lock(&test.lock);++test.native_frees;pthread_mutex_unlock(&test.lock);
 }
-static int native_reset(void *j)
-{ assert(j==jitter());++test.native_resets;return 0; }
+static void native_reset(void *j)
+{ assert(j==jitter());++test.native_resets; }
 static int native_read(void *j,void *out,size_t n)
 { (void)j;memset(out,0,n);return 0; }
 static ssize_t native_send(int fd,const void *packet,size_t n,int flags,
@@ -177,7 +181,7 @@ static void *lifecycle(void *mode)
 {
     signal_flag(&test.life_entered);
     switch((uintptr_t)mode) {
-        case 0:assert(!RTPJitterBufferReset(jitter()));break;
+        case 0:RTPJitterBufferReset(jitter());break;
         case 1:RTPJitterBufferFree(jitter());break;
         default:cp_media_forget((void *)1);break;
     }
@@ -188,6 +192,7 @@ static void blocked_transmit(unsigned mode)
     setup(10+mode);make_receive();test.hold_send=1;
     struct stream_ticket old=stream_capture(jitter());
     pthread_t tx,rx,life;
+    unsigned resets_before = test.native_resets;
     assert(!pthread_create(&tx,NULL,sender,NULL));wait_flag(&test.send_entered);
     assert(!pthread_create(&life,NULL,lifecycle,(void *)(uintptr_t)mode));wait_flag(&test.life_entered);
     /* Even a waiting free/reset/forget must not acquire RX before stalled TX. */
@@ -197,6 +202,7 @@ static void blocked_transmit(unsigned mode)
     assert(!pthread_mutex_trylock(&lock));pthread_mutex_unlock(&lock);
     signal_flag(&test.release_send);
     assert(!pthread_join(tx,NULL));assert(!pthread_join(rx,NULL));assert(!pthread_join(life,NULL));
+    if(mode==0)assert(test.native_resets==resets_before+1);
     if(mode!=1)RTPJitterBufferFree(jitter());
     cp_media_forget((void *)1);
     setup(30+mode);assert(!stream_begin(old,&rx_lock));assert(!stream_begin(old,&tx_lock));
@@ -230,11 +236,10 @@ static uint32_t cf_dict_type(void) { return 1; }
 static uint32_t cf_array_type(void) { return 2; }
 static void *cf_get(const void *p,const void *k)
 { return p==&teardown_request && !strcmp(k,"streams")?&teardown_array:NULL; }
-static long cf_count(const void *p) { (void)p;return 1; }
-static void *cf_at(const void *p,long i) { (void)p;assert(!i);return &teardown_descriptor; }
+static int cf_count(const void *p) { (void)p;return 1; }
+static void *cf_at(const void *p,int i) { (void)p;assert(!i);return &teardown_descriptor; }
 static int64_t cf_integer(void *p,const void *k,int *err)
 { (void)p;assert(!strcmp(k,"type"));if(err)*err=0;return 100; }
-static int old_reset_result;
 static void *late_cleanup(void *argument)
 {
     unsigned mode=(unsigned)(uintptr_t)argument;
@@ -244,7 +249,7 @@ static void *late_cleanup(void *argument)
     pthread_mutex_unlock(&test.lock);
     switch(mode) {
         case 0:RTPJitterBufferFree(jitter());break;
-        case 1:old_reset_result=RTPJitterBufferReset(jitter());break;
+        case 1:RTPJitterBufferReset(jitter());break;
         case 2:cp_media_forget((void *)1);break;
         case 3:cp_media_teardown(native_session,NULL,0);break;
         default:cp_media_teardown(native_session,&teardown_request,0);break;
@@ -270,7 +275,6 @@ static void cleanup_across_reuse(unsigned mode)
     assert(test.native_frees==frees && test.native_resets==resets);
     assert(sessions[0].owner && !sessions[0].retired && sessions[0].streams[0].active);
     assert(sessions[0].streams[0].generation==media && stream_capture(jitter()).generation==codec);
-    if(mode==1)assert(old_reset_result==kStateErr);
     make_receive();receiver(NULL);
     RTPJitterBufferFree(jitter());cp_media_forget((void *)1);
 }
@@ -292,10 +296,16 @@ int main(void)
     unsigned inits=test.native_inits,frees=test.native_frees;
     assert(RTPJitterBufferInit(jitter(),48000,2,0)==kStateErr);
     assert(test.native_inits==inits && test.native_frees==frees);
-    struct stream_ticket before_reset=stream_capture(jitter());assert(!RTPJitterBufferReset(jitter()));
+    unsigned resets=test.native_resets;
+    struct stream_ticket before_reset=stream_capture(jitter());
+    RTPJitterBufferReset(jitter());
+    assert(test.native_resets==resets+1);
     assert(!stream_begin(before_reset,&rx_lock));assert(!stream_begin(before_reset,&tx_lock));
-    uint64_t generation=stream_generation;stream_generation=UINT64_MAX;
-    assert(RTPJitterBufferReset(jitter())==kStateErr);stream_generation=generation;
+    uint64_t generation=stream_generation;uint64_t cur_gen=stream_capture(jitter()).generation;
+    resets=test.native_resets;stream_generation=UINT64_MAX;
+    RTPJitterBufferReset(jitter());
+    assert(test.native_resets==resets && stream_capture(jitter()).generation==cur_gen);
+    stream_generation=generation;
     test.fail_send=1;send_mic(12345);assert(sessions[0].streams[0].send_nonce==1);
     test.fail_send=0;send_mic(12345+960);assert(sessions[0].streams[0].send_nonce==2);
     RTPJitterBufferFree(jitter());cp_media_forget((void *)1);
@@ -385,6 +395,131 @@ int main(void)
         assert(!RTPJitterBufferInit(jitter(), 48000, 4, 1000));
         assert(test.last_native_latency == 1000);
         RTPJitterBufferFree(jitter());
+
+        /* 6) MainHigh (wire_type=102) subtracts downstream platform output latency,
+         * clamped at 250 ms, without altering wire_type=100/101, retired, or wired. */
+        assert(!setenv("CARPLAY_DIO_OWNER_MODE", "wireless", 1));
+        assert(!unsetenv("AUDIO_RT_BUFFER_MS"));
+        test.plat_latency_ms = 201u;
+        test.plat_calls = 0u;
+        {
+            struct cp_media_audio_info info;
+            assert(!cp_media_audio_lookup(NULL, &info));
+            assert(!cp_media_audio_lookup(jitter(), NULL));
+        }
+        media_mutation_lock();
+        ms->active = 1; ms->type = 100; ms->wire_type = 100;
+        ms->audio_format = UINT64_C(1) << 30; ms->audio_latency_ms = 1000;
+        ms->generation = ++media_generation;
+        media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        st = find(jitter());
+        assert(st && st->queue && st->eff_latency == 1000u && test.plat_calls == 0u);
+        RTPJitterBufferFree(jitter());
+
+        /* wire_type=101 (AltAudio) stays 160 ms and never queries plat latency. */
+        media_mutation_lock();
+        memset(alt_ms, 0, sizeof(*alt_ms));
+        alt_ms->active = 1; alt_ms->type = 101; alt_ms->wire_type = 101;
+        alt_ms->audio_format = UINT64_C(1) << 30; alt_ms->audio_latency_ms = 80;
+        alt_ms->generation = ++media_generation;
+        media_mutation_unlock();
+        assert(!RTPJitterBufferInit(alt_jitter, 48000, 2, 80));
+        st = find(alt_jitter);
+        assert(st && st->queue && st->eff_latency == 160u && test.plat_calls == 0u);
+        RTPJitterBufferFree(alt_jitter);
+        media_mutation_lock(); memset(alt_ms, 0, sizeof(*alt_ms)); media_mutation_unlock();
+
+        /* wire_type=102: 1000 - 201 = 799 (also when stock passes latency=50 or -10). */
+        media_mutation_lock();
+        ms->wire_type = 102; ms->audio_latency_ms = 1000;
+        ms->generation = ++media_generation;
+        media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        assert(test.last_native_latency == 1000);
+        assert(test.plat_calls == 1u && test.last_plat_rate == 48000u && test.last_plat_channels == 1u);
+        st = find(jitter());
+        assert(st && st->queue && st->eff_latency == 799u);
+        RTPJitterBufferFree(jitter());
+
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 50));
+        st = find(jitter());
+        assert(st && st->eff_latency == 799u);
+        RTPJitterBufferFree(jitter());
+
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, -10));
+        st = find(jitter());
+        assert(st && st->eff_latency == 799u);
+        RTPJitterBufferFree(jitter());
+
+        /* Boundary: 451 - 201 = 250, 400 -> 250, 250 -> 250 (still queries plat). */
+        media_mutation_lock(); ms->audio_latency_ms = 451; ms->generation = ++media_generation; media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 451));
+        st = find(jitter()); assert(st && st->eff_latency == 250u);
+        RTPJitterBufferFree(jitter());
+
+        media_mutation_lock(); ms->audio_latency_ms = 400; ms->generation = ++media_generation; media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 400));
+        st = find(jitter()); assert(st && st->eff_latency == 250u);
+        RTPJitterBufferFree(jitter());
+
+        unsigned calls_before_250 = test.plat_calls;
+        media_mutation_lock(); ms->audio_latency_ms = 250; ms->generation = ++media_generation; media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 250));
+        st = find(jitter()); assert(st && st->eff_latency == 250u && test.plat_calls == calls_before_250 + 1u);
+        RTPJitterBufferFree(jitter());
+
+        /* Overflow guard (UINT_MAX) and >1200 ms clamp alignment with cp_audio_queue. */
+        test.plat_latency_ms = UINT_MAX;
+        media_mutation_lock(); ms->audio_latency_ms = 1000; ms->generation = ++media_generation; media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        st = find(jitter()); assert(st && st->eff_latency == 250u);
+        RTPJitterBufferFree(jitter());
+
+        test.plat_latency_ms = 201u;
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1500));
+        st = find(jitter()); assert(st && st->eff_latency == CP_AUDIO_QUEUE_MAX_LATENCY_MS);
+        RTPJitterBufferFree(jitter());
+
+        /* AUDIO_RT_BUFFER_MS applies after subtraction (1000 keeps 799, 600 -> 600, 200 -> 200). */
+        assert(!setenv("AUDIO_RT_BUFFER_MS", "1000", 1));
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        st = find(jitter()); assert(st && st->eff_latency == 799u);
+        RTPJitterBufferFree(jitter());
+
+        assert(!setenv("AUDIO_RT_BUFFER_MS", "600", 1));
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        assert(test.last_native_latency == 600);
+        st = find(jitter()); assert(st && st->eff_latency == 600u);
+        RTPJitterBufferFree(jitter());
+
+        assert(!setenv("AUDIO_RT_BUFFER_MS", "200", 1));
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        assert(test.last_native_latency == 200);
+        st = find(jitter()); assert(st && st->eff_latency == 200u);
+        RTPJitterBufferFree(jitter());
+        assert(!unsetenv("AUDIO_RT_BUFFER_MS"));
+
+        /* plat=0, wired mode, and retired session skip subtraction. */
+        test.plat_latency_ms = 0u;
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        st = find(jitter()); assert(st && st->eff_latency == 1000u);
+        RTPJitterBufferFree(jitter());
+
+        test.plat_latency_ms = 201u;
+        unsigned calls_before_wired = test.plat_calls;
+        assert(!setenv("CARPLAY_DIO_OWNER_MODE", "wired", 1));
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        st = find(jitter()); assert(st && st->eff_latency == 1000u && test.plat_calls == calls_before_wired);
+        RTPJitterBufferFree(jitter());
+        assert(!setenv("CARPLAY_DIO_OWNER_MODE", "wireless", 1));
+
+        unsigned calls_before_ret = test.plat_calls;
+        media_mutation_lock(); sessions[0].retired = 1; media_mutation_unlock();
+        assert(!RTPJitterBufferInit(jitter(), 48000, 2, 1000));
+        assert(!find(jitter()) && test.plat_calls == calls_before_ret);
+        media_mutation_lock(); sessions[0].retired = 0; media_mutation_unlock();
+        test.plat_latency_ms = 0u;
 
         cp_media_forget((void *)1);
         test.custom_init = 0;

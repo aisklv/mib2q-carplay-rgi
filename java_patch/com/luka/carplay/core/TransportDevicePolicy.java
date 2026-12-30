@@ -8,9 +8,14 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Hashtable;
 import de.audi.app.terminalmode.IContext;
 import de.audi.app.terminalmode.device.TMDevice;
+import de.audi.app.terminalmode.device.TMDeviceID;
+import de.audi.atip.interapp.terminalmode.DefaultTerminalModeUpdateListener;
+import de.audi.atip.interapp.terminalmode.TerminalModeDevice;
 import de.audi.app.terminalmode.device.TMDeviceControl;
 import de.audi.app.terminalmode.dsi.carplay.CarplayDSILifecycleController;
 import de.audi.atip.utils.generics.GIterator;
@@ -40,6 +45,7 @@ public final class TransportDevicePolicy {
     private static Hashtable cachedDigestToBtKey = new Hashtable();
     private static final Hashtable forgottenTombstones = new Hashtable();
     private static final long FORGOTTEN_TOMBSTONE_MS = 15000L;
+    private static final int MAX_FORGOTTEN_TOMBSTONES = 64;
     private static volatile TMDevice activeDeviceForTest;
     private static volatile boolean activeDeviceTestOverride;
 
@@ -403,6 +409,134 @@ public final class TransportDevicePolicy {
         return addr != null && isWirelessAddress(addr);
     }
 
+    private static final Object REMINDER_LOCK = new Object();
+    private static WeakReference lastReminderListener;
+    private static TerminalModeDevice lastReminderDevice;
+    private static final ArrayList stoppedReminderListeners = new ArrayList();
+
+    private static boolean isStoppedReminderListenerLocked(Object listener) {
+        if (listener == null) return false;
+        boolean found = false;
+        for (int i = stoppedReminderListeners.size() - 1; i >= 0; i--) {
+            WeakReference ref = (WeakReference) stoppedReminderListeners.get(i);
+            Object obj = ref != null ? ref.get() : null;
+            if (obj == null) {
+                stoppedReminderListeners.remove(i);
+            } else if (obj == listener) {
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    private static void markStoppedReminderListenerLocked(Object listener) {
+        if (listener == null || isStoppedReminderListenerLocked(listener)) return;
+        stoppedReminderListeners.add(new WeakReference(listener));
+    }
+
+    /** Clears tracked reminder listener state (tests only). */
+    public static void resetReminderHookState() {
+        synchronized (REMINDER_LOCK) {
+            lastReminderListener = null;
+            lastReminderDevice = null;
+            stoppedReminderListeners.clear();
+        }
+    }
+
+    /** Only the reminder listener treats projection as evidence of a phone left behind.
+     * The independent phone-box and USB/Bluetooth checks remain in the stock handler. */
+    public static boolean activeForPhoneReminder(TerminalModeDevice device) {
+        return activeForPhoneReminder(device, null);
+    }
+
+    /** Hook entry point for ReminderPopupHandler$ReminderTMUpdateListener. Records the live
+     *  listener and active device (weakly, cleared on inactive, ignored once stopped) so toggling
+     *  the "Wired Phone Reminder Only" setting takes effect immediately for an active session. */
+    public static boolean activeForPhoneReminder(TerminalModeDevice device,
+                                                 DefaultTerminalModeUpdateListener listener) {
+        if (listener != null) {
+            synchronized (REMINDER_LOCK) {
+                if (!isStoppedReminderListenerLocked(listener)) {
+                    lastReminderListener = new WeakReference(listener);
+                    lastReminderDevice = (device != null && device.isActive()) ? device : null;
+                }
+            }
+        }
+        if (device == null || !device.isActive()) return false;
+        if (!CarPlaySettingsUi.isWiredReminderOnly()) return true;
+        if (device.getConnectionMethod() != TerminalModeDevice.CONN_METHOD_CARPLAY) return true;
+        Object token = device.getToken();
+        return !(token instanceof TMDeviceID) || !isWirelessAddress(((TMDeviceID)token).address);
+    }
+
+    /** Top-of-method guard for ReminderPopupHandler$ReminderTMUpdateListener.updateActiveDeviceState:
+     *  returns true once stopService() has torn down this listener so a late OSGi callback captured
+     *  before unregister() exits before writing isTerminalModeActive or calling setExtendedPowerState. */
+    public static boolean isReminderListenerStopped(DefaultTerminalModeUpdateListener listener) {
+        if (listener == null) return false;
+        synchronized (REMINDER_LOCK) {
+            return isStoppedReminderListenerLocked(listener);
+        }
+    }
+
+    /** Clears and tombstones tracked reminder listener state on
+     *  WirelessChargingServiceProvider.stopService() (ReminderPopupHandler.deinit), serialized on
+     *  the listener monitor (lock order: listener -> REMINDER_LOCK) so a late OSGi callback
+     *  captured before unregister cannot re-register a stopped handler. */
+    public static void onReminderServiceStopped(Object service) {
+        if (!(service instanceof DefaultTerminalModeUpdateListener)) return;
+        synchronized (service) {
+            synchronized (REMINDER_LOCK) {
+                markStoppedReminderListenerLocked(service);
+                if (lastReminderListener != null && lastReminderListener.get() == service) {
+                    lastReminderListener = null;
+                    lastReminderDevice = null;
+                }
+            }
+        }
+    }
+
+    /** Re-evaluates the live stock ReminderPopupHandler when the wired-only preference changes
+     *  or finishes loading at boot so isTerminalModeActive and extended power stay accurate.
+     *  Serialized on the listener monitor (matching ACC_SYNCHRONIZED on updateActiveDeviceState,
+     *  lock order: listener -> REMINDER_LOCK) so a concurrent disconnect, listener replacement,
+     *  or deinit can never be undone by a stale replay. */
+    public static void onWiredReminderPolicyChanged() {
+        DefaultTerminalModeUpdateListener listener = null;
+        synchronized (REMINDER_LOCK) {
+            if (lastReminderListener != null) {
+                Object ref = lastReminderListener.get();
+                if (ref instanceof DefaultTerminalModeUpdateListener
+                        && !isStoppedReminderListenerLocked(ref)) {
+                    listener = (DefaultTerminalModeUpdateListener) ref;
+                } else {
+                    lastReminderListener = null;
+                    lastReminderDevice = null;
+                }
+            }
+        }
+        if (listener == null) return;
+        synchronized (listener) {
+            TerminalModeDevice device = null;
+            synchronized (REMINDER_LOCK) {
+                if (!isStoppedReminderListenerLocked(listener)
+                        && lastReminderListener != null
+                        && lastReminderListener.get() == listener
+                        && lastReminderDevice != null
+                        && lastReminderDevice.isActive()) {
+                    device = lastReminderDevice;
+                }
+            }
+            if (device != null) {
+                try {
+                    listener.updateActiveDeviceState(device);
+                } catch (Throwable t) {
+                    Log.w(TAG, "live phone reminder policy refresh failed: " + t);
+                }
+            }
+        }
+    }
+
     /** Used by CoMaDeviceSmartphone.getProperties():
      *  - Wired USB / AA / CarLife: preserve stock attached semantics.
      *  - Wireless CarPlay: treat an attached-but-idle peer as disconnected so MMI Connection
@@ -437,8 +571,45 @@ public final class TransportDevicePolicy {
         return null;
     }
 
+    private static void pruneForgottenTombstonesLocked(long now) {
+        if (forgottenTombstones.isEmpty()) return;
+        java.util.Enumeration keys = forgottenTombstones.keys();
+        java.util.Vector expired = null;
+        while (keys.hasMoreElements()) {
+            Object k = keys.nextElement();
+            Long until = (Long) forgottenTombstones.get(k);
+            if (until == null || now >= until.longValue()) {
+                if (expired == null) expired = new java.util.Vector();
+                expired.addElement(k);
+            }
+        }
+        if (expired != null) {
+            for (int i = 0; i < expired.size(); i++) {
+                forgottenTombstones.remove(expired.elementAt(i));
+            }
+        }
+        while (forgottenTombstones.size() > MAX_FORGOTTEN_TOMBSTONES - 3) {
+            Object oldestKey = null;
+            long oldestUntil = Long.MAX_VALUE;
+            java.util.Enumeration rem = forgottenTombstones.keys();
+            while (rem.hasMoreElements()) {
+                Object k = rem.nextElement();
+                Long u = (Long) forgottenTombstones.get(k);
+                long uv = u != null ? u.longValue() : Long.MIN_VALUE;
+                if (oldestKey == null || uv < oldestUntil) {
+                    oldestKey = k;
+                    oldestUntil = uv;
+                }
+            }
+            if (oldestKey == null) break;
+            forgottenTombstones.remove(oldestKey);
+        }
+    }
+
     private static synchronized void markForgotten(String addr, String btKey) {
-        Long until = new Long(System.currentTimeMillis() + FORGOTTEN_TOMBSTONE_MS);
+        long now = System.currentTimeMillis();
+        pruneForgottenTombstonesLocked(now);
+        Long until = new Long(now + FORGOTTEN_TOMBSTONE_MS);
         if (addr != null && addr.length() > 0) {
             String lower = addr.trim().toLowerCase();
             forgottenTombstones.put(lower, until);
@@ -517,6 +688,7 @@ public final class TransportDevicePolicy {
         synchronized (liveDsiStates) {
             liveDsiStates.remove(control);
             controlMachines.remove(control);
+            lastPhysicalDevices.remove(control);
         }
         Log.i(TAG, "Forgetting inactive wireless CarPlay device addr=" + addr + " btKey=" + btKey);
         if (deviceManager != null) {
@@ -536,16 +708,37 @@ public final class TransportDevicePolicy {
     public static final int DSI_STATE_CONNECTED = 1;
     public static final int DSI_STATE_STARTED = 2;
     public static final int DSI_STATE_STOPPED = 3;
-    /* Stock TMDeviceControl$SM message codes sent for DSI CONNECTED (1) and STARTED (2). */
+    /* Stock TMDeviceControl$SM message codes (TMDeviceControl$TMDeviceControlState.processMessage). */
+    private static final int SM_MSG_DEVICE_DISCOVERED = 1;
+    private static final int SM_MSG_DEVICE_NOT_DISCOVERED = 4;
     private static final int SM_MSG_CONNECTED = 5;
     private static final int SM_MSG_STARTED = 6;
+    private static final int SM_MSG_DEVICE_DISCOVERED_DEBOUNCED = 16;
     /** Wireless TMDeviceControl -> Integer last SI DSI state while SI reports a live session. */
     private static final Hashtable liveDsiStates = new Hashtable();
     /** Wireless TMDeviceControl -> its stock StateMachine (captured inside TMDeviceControl). */
     private static final Hashtable controlMachines = new Hashtable();
+    /** Wireless TMDeviceControl -> last PhysicalDevice (for recovering NotDiscovered/Detaching). */
+    private static final Hashtable lastPhysicalDevices = new Hashtable();
 
     public static boolean isReadyForConnectState(Object state) {
         return state != null && state.getClass().getName().endsWith("$ReadyForConnect");
+    }
+
+    public static boolean isConnectingState(Object state) {
+        return state != null && state.getClass().getName().endsWith("$Connecting");
+    }
+
+    public static boolean isActiveState(Object state) {
+        return state != null && state.getClass().getName().endsWith("$Active");
+    }
+
+    public static boolean isNotDiscoveredState(Object state) {
+        return state != null && state.getClass().getName().endsWith("$NotDiscoveredState");
+    }
+
+    public static boolean isCleaningUpAndDetachingState(Object state) {
+        return state != null && state.getClass().getName().endsWith("$CleaningUpAndDetaching");
     }
 
     /** SI reported STARTED while HMI already fell back to ReadyForConnect (stock ActivatingSubsystem
@@ -565,12 +758,25 @@ public final class TransportDevicePolicy {
             && (lastDsiState == DSI_STATE_CONNECTED || lastDsiState == DSI_STATE_STARTED);
     }
 
-    private static boolean inReadyForConnect(StateMachine sm) {
+    private static Object currentStateSafe(StateMachine sm) {
         try {
-            return sm != null && isReadyForConnectState(sm.getCurrentState());
+            return sm != null ? sm.getCurrentState() : null;
         } catch (Throwable t) {
-            return false;
+            return null;
         }
+    }
+
+    private static boolean inReadyForConnect(StateMachine sm) {
+        return isReadyForConnectState(currentStateSafe(sm));
+    }
+
+    private static void clearStaleNotDiscovered(StateMachine sm, String address, String reason) {
+        try {
+            if (sm != null && sm.hasMessages(SM_MSG_DEVICE_NOT_DISCOVERED)) {
+                Log.i(TAG, "Clearing stale deviceNotDiscovered (" + reason + ") for " + address);
+                sm.removeMessages(SM_MSG_DEVICE_NOT_DISCOVERED);
+            }
+        } catch (Throwable ignored) { }
     }
 
     private static void pruneControlMapsLocked() {
@@ -581,6 +787,7 @@ public final class TransportDevicePolicy {
             if (d == null || !d.isValid()) {
                 liveDsiStates.remove(c);
                 controlMachines.remove(c);
+                lastPhysicalDevices.remove(c);
             }
         }
         if (liveDsiStates.size() > 32) {
@@ -594,6 +801,44 @@ public final class TransportDevicePolicy {
                 controlMachines.remove(c);
             }
         }
+        keys = lastPhysicalDevices.keys();
+        while (keys.hasMoreElements()) {
+            TMDeviceControl c = (TMDeviceControl) keys.nextElement();
+            TMDevice d = c.getTmDevice();
+            if (d == null || !d.isValid()) {
+                lastPhysicalDevices.remove(c);
+            }
+        }
+        if (lastPhysicalDevices.size() > 32) {
+            lastPhysicalDevices.clear();
+        }
+    }
+
+    /** Inserted at the top of stock TMDeviceControl.deviceDiscovered(PhysicalDevice).
+     *  Stock Connecting.deviceNotDiscovered() defers MSG_DEVICE_NOT_DISCOVERED (4), and
+     *  inherited DiscoveredState.deviceDiscovered() does NOT clear that deferred message —
+     *  so the next 1|CONNECTED transition to ActivatingSubsystem replays the stale detach and
+     *  tears down into CleaningUpAndDetaching -> NotDiscoveredState while CarPlay streams live.
+     *  Clearing deferred/queued code 4 on re-discovery disarms that poison pill. */
+    public static void observeDeviceDiscovered(TMDeviceControl control, StateMachine sm,
+                                               Object physicalDevice) {
+        if (control == null || sm == null) return;
+        TMDevice device = control.getTmDevice();
+        if (!wireless(device)) {
+            synchronized (liveDsiStates) {
+                lastPhysicalDevices.remove(control);
+            }
+            return;
+        }
+        synchronized (liveDsiStates) {
+            if (physicalDevice != null) {
+                if (lastPhysicalDevices.size() >= 32 && !lastPhysicalDevices.containsKey(control)) {
+                    pruneControlMapsLocked();
+                }
+                lastPhysicalDevices.put(control, physicalDevice);
+            }
+        }
+        clearStaleNotDiscovered(sm, device.getUniqueID().address, "deviceDiscovered");
     }
 
     /** Inserted at the top of stock TMDeviceControl.setConnectionStateByDSIState(int). The stock
@@ -605,9 +850,11 @@ public final class TransportDevicePolicy {
             synchronized (liveDsiStates) {
                 liveDsiStates.remove(control);
                 controlMachines.remove(control);
+                lastPhysicalDevices.remove(control);
             }
             return;
         }
+        Object phys;
         synchronized (liveDsiStates) {
             if (state == DSI_STATE_CONNECTED || state == DSI_STATE_STARTED) {
                 if (liveDsiStates.size() >= 32 && !liveDsiStates.containsKey(control)) {
@@ -619,11 +866,36 @@ public final class TransportDevicePolicy {
                 liveDsiStates.remove(control);
                 controlMachines.remove(control);
             }
+            phys = lastPhysicalDevices.get(control);
         }
-        if (shouldReplayConnectedBeforeStarted(state, inReadyForConnect(sm), true)) {
-            Log.i(TAG, "SI STARTED while HMI is in ReadyForConnect for "
-                + device.getUniqueID().address + "; replaying CONNECTED -> ActivatingSubsystem");
+        if (state != DSI_STATE_CONNECTED && state != DSI_STATE_STARTED) {
+            return;
+        }
+        String addr = device.getUniqueID().address;
+        clearStaleNotDiscovered(sm, addr, "DSI state " + state);
+        Object curState = currentStateSafe(sm);
+        if (shouldReplayConnectedBeforeStarted(
+                state, isReadyForConnectState(curState) || isConnectingState(curState), true)) {
+            Log.i(TAG, "SI STARTED while HMI is in " + curState.getClass().getName() + " for "
+                + addr + "; replaying CONNECTED -> ActivatingSubsystem");
             sm.sendMessage(SM_MSG_CONNECTED);
+        } else if (isNotDiscoveredState(curState) && phys != null && !isForgottenDevice(device)) {
+            Log.i(TAG, "SI state " + state + " while HMI is in NotDiscoveredState for "
+                + addr + "; re-discovering -> ReadyForConnect");
+            sm.sendMessage(SM_MSG_DEVICE_DISCOVERED_DEBOUNCED, phys);
+            if (state == DSI_STATE_STARTED && !isActiveState(currentStateSafe(sm))) {
+                sm.sendMessage(SM_MSG_CONNECTED);
+            }
+        } else if (isCleaningUpAndDetachingState(curState) && phys != null && !isForgottenDevice(device)) {
+            boolean alreadyQueued = false;
+            try {
+                alreadyQueued = sm.hasMessages(SM_MSG_DEVICE_DISCOVERED);
+            } catch (Throwable ignored) { }
+            if (!alreadyQueued) {
+                Log.i(TAG, "SI state " + state + " while HMI is in CleaningUpAndDetaching for "
+                    + addr + "; queueing re-discovery");
+                sm.sendMessage(SM_MSG_DEVICE_DISCOVERED, phys);
+            }
         }
     }
 

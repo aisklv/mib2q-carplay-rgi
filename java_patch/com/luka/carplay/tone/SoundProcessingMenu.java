@@ -99,31 +99,45 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     static final int TEXT_SOUND_EFFECTS              = 1001038;
     static final int TEXT_SPATIAL_REQUIRED_HINT      = 1001039;
     static final int TEXT_HEIGHT_EFFECT_OFF_HINT     = 1001040;
-    static final int TEXT_LAST                       = 1001040;
+    static final int TEXT_HEIGHT_BASS_MGMT           = 1001041;
+    static final int TEXT_HEIGHT_BASS_MGMT_HINT      = 1001042;
+    static final int TEXT_CENTRE_BALANCE             = 1001043;
+    static final int TEXT_CENTRE_BALANCE_HINT        = 1001044;
+    static final int TEXT_REAR_BALANCE               = 1001045;
+    static final int TEXT_REAR_BALANCE_HINT          = 1001046;
+    static final int TEXT_TRIM_UPMIX_OFF_HINT        = 1001047;
+    static final int TEXT_DB_M3                      = 1001048;
+    static final int TEXT_DB_0                       = 1001049;
+    static final int TEXT_DB_P3                      = 1001050;
+    static final int TEXT_DB_P6                      = 1001051;
+    static final int TEXT_SEC_CP512_HINT_V2          = 1001052;
+    static final int TEXT_CENTRE_MGMT                = 1001053;
+    static final int TEXT_CENTRE_MGMT_HINT           = 1001054;
+    static final int TEXT_LAST                       = 1001054;
 
     private static final String[] FALLBACK_TEXTS = new String[]{
         "General",
-        "Radio, Media, Bluetooth, and when CarPlay is disconnected",
+        "Non-CarPlay audio (Radio, Media, Bluetooth)",
         "CarPlay 2.0",
         "Stereo audio (Spotify, YouTube, stereo tracks)",
         "CarPlay 5.1",
         "Discrete 5.1 multichannel CarPlay audio",
         "CarPlay 5.1.2",
-        "Height balance for native Dolby Atmos 5.1.2 audio",
+        "Height balance for native Dolby Atmos 5.1.2",
         "Sound processing",
-        "Turn off for direct linear bypass on non-CarPlay sources",
+        "Turn off for linear bypass outside CarPlay",
         "Surround level",
         "Amplifier surround effect strength",
-        "Disabled while UpMix is active (prevents double upmix)",
+        "Disabled with UpMix to avoid double upmix",
         "3D effect",
         "Amplifier 3D height effect intensity",
         "Height effect",
-        "Synthesize overhead height channels when UpMix is active",
-        "Synthesize overhead height channels from discrete 5.1",
+        "Create height channels when UpMix is active",
+        "Create height channels from discrete 5.1",
         "Height level",
-        "Overhead speaker level for Dolby Atmos 5.1.2 (Off / 0 / +3 / +6 dB)",
+        "Overhead speaker level (Off / 0 / +3 / +6 dB)",
         "UpMix",
-        "Expand CarPlay stereo into multichannel surround",
+        "Convert CarPlay stereo into surround sound",
         "Off",
         "Low",
         "Medium",
@@ -131,8 +145,22 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
         "Normal",
         "Intense",
         "Sound effects",
-        "Enable Spatial Audio in CarPlay settings to configure",
-        "Enable UpMix above to use Height effect"
+        "Enable Spatial Audio in CarPlay settings",
+        "Enable UpMix to use Height effect",
+        "Height bass management",
+        "Copy height bass below 450 Hz to front L/R",
+        "Centre balance",
+        "Centre channel level (-3 / 0 / +3 dB)",
+        "Rear balance",
+        "Rear surround level (-3 / 0 / +3 dB)",
+        "Enable UpMix to adjust channel balance",
+        "-3 dB",
+        "0 dB",
+        "+3 dB",
+        "+6 dB",
+        "Dolby Atmos 5.1.2 balance and height bass",
+        "Centre management",
+        "Mix front left and right into the centre"
     };
 
     /* Deterministic internal IDs for focus restoration across Back and refreshes. */
@@ -149,7 +177,15 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     private static final int INTERNAL_ID_CP20_HEIGHT   = 1009935;
     private static final int INTERNAL_ID_CP51_SURR     = 1009936;
     private static final int INTERNAL_ID_CP51_HEIGHT   = 1009937;
-    private static final int INTERNAL_ID_CP512_HEIGHT  = 1009938;
+    private static final int INTERNAL_ID_CP512_HBM     = 1009938;
+    private static final int INTERNAL_ID_CP20_CENTRE   = 1009939;
+    private static final int INTERNAL_ID_CP20_REAR     = 1009940;
+    private static final int INTERNAL_ID_CP51_CENTRE   = 1009941;
+    private static final int INTERNAL_ID_CP51_REAR     = 1009942;
+    private static final int INTERNAL_ID_CP512_CENTRE  = 1009943;
+    private static final int INTERNAL_ID_CP512_REAR    = 1009944;
+    private static final int INTERNAL_ID_CP51_CM       = 1009945;
+    private static final int INTERNAL_ID_CP512_CM      = 1009946;
 
     private static final int[] SUBMENU_BITMAPS = new int[]{ 39, 39, 39, 39 };
     private static final int[] COMBO_BITMAPS = createComboBitmaps();
@@ -172,7 +208,6 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     private final IWrappedFont[] refComboFonts;
     private final int refSurroundLabelId;
     private final int refThreeDLabelId;
-    private final int[] refHeightChoiceIds;
 
     private AbstractWidget[] effectsItems = null;
     private MenuItemController entryItem = null;
@@ -206,6 +241,8 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     private MenuItemController genThreeDItem;
     private MenuItemController cp20SurroundItem;
     private MenuItemController cp20HeightItem;
+    private MenuItemController cp20CentreItem;
+    private MenuItemController cp20RearItem;
     private MenuItemController cp51SurroundItem;
     private MenuItemController rootCp20Item;
     private MenuItemController rootCp51Item;
@@ -227,9 +264,6 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             ? refSubmenu.getLabelId() : TEXT_SURROUND_LEVEL;
         this.refThreeDLabelId = (refCombo != null && refCombo.getLabelId() > 0)
             ? refCombo.getLabelId() : TEXT_THREE_D_EFFECT;
-        int[] stockChoices = (refCombo != null) ? refCombo.getTextIds() : null;
-        this.refHeightChoiceIds = (stockChoices != null && stockChoices.length == 4)
-            ? stockChoices : new int[]{ TEXT_OFF, TEXT_LOW, TEXT_MEDIUM, TEXT_HIGH };
         initRotaryOverlay();
         SoundProcessingProfiles.setUiListener(this);
     }
@@ -500,6 +534,8 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
                 rootCp512Item = null;
                 cp20SurroundItem = null;
                 cp20HeightItem = null;
+                cp20CentreItem = null;
+                cp20RearItem = null;
                 cp51SurroundItem = null;
             }
         }
@@ -604,7 +640,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             rootCp51Item = cp51;
 
             if (SoundProcessingProfiles.isAmp512()) {
-                MenuItemController cp512 = createSubmenuRow(TEXT_SEC_CP512, TEXT_SEC_CP512_HINT,
+                MenuItemController cp512 = createSubmenuRow(TEXT_SEC_CP512, TEXT_SEC_CP512_HINT_V2,
                     INTERNAL_ID_ROW_CP512, SoundProcessingProfiles.FMT_5_1_2, new Runnable() {
                         public void run() { openProfilePage(PAGE_CP_5_1_2, INTERNAL_ID_ROW_CP512); }
                     });
@@ -632,7 +668,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             genSurroundItem = surr;
 
             MenuItemController td = createComboRow(SoundControlUi.MODEL_GEN_THREE_D,
-                refThreeDLabelId, heightChoiceTextIds(), TEXT_THREE_D_HINT, INTERNAL_ID_GEN_3D);
+                refThreeDLabelId, stockThreeDChoiceTextIds(), TEXT_THREE_D_HINT, INTERNAL_ID_GEN_3D);
             SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_GEN_THREE_D, td);
             genThreeDItem = td;
 
@@ -644,7 +680,7 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
     private void buildCp20Page() {
         if (cachedCp20Items == null) {
             MenuItemController upmix = createComboRow(SoundControlUi.MODEL_CP20_UPMIX,
-                TEXT_UPMIX, new int[]{ refHeightChoiceIds[0], TEXT_NORMAL, TEXT_INTENSE },
+                TEXT_UPMIX, new int[]{ TEXT_OFF, TEXT_NORMAL, TEXT_INTENSE },
                 TEXT_UPMIX_HINT, INTERNAL_ID_CP20_UPMIX);
             SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP20_UPMIX, upmix);
 
@@ -659,14 +695,32 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             int hLabel = amp512 ? TEXT_HEIGHT_EFFECT : refThreeDLabelId;
             int hHint = amp512 ? TEXT_HEIGHT_EFFECT_20_HINT : TEXT_THREE_D_HINT;
             MenuItemController height = createComboRow(SoundControlUi.MODEL_CP20_HEIGHT,
-                hLabel, heightChoiceTextIds(), hHint, INTERNAL_ID_CP20_HEIGHT);
+                hLabel, heightChoiceTextIds(amp512), hHint, INTERNAL_ID_CP20_HEIGHT);
             if (amp512) height.setInfolineTextIdsDisabled(new int[]{ TEXT_HEIGHT_EFFECT_OFF_HINT });
             SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP20_HEIGHT, height);
             cp20HeightItem = height;
 
-            cachedCp20Items = new MenuItemController[]{ upmix, surr, height };
+            MenuItemController centre = createComboRow(SoundControlUi.MODEL_CP20_CENTRE,
+                TEXT_CENTRE_BALANCE, trimChoiceTextIds(), TEXT_CENTRE_BALANCE_HINT, INTERNAL_ID_CP20_CENTRE);
+            centre.setInfolineTextIdsDisabled(new int[]{ TEXT_TRIM_UPMIX_OFF_HINT });
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP20_CENTRE, centre);
+            cp20CentreItem = centre;
+
+            MenuItemController rear = createComboRow(SoundControlUi.MODEL_CP20_REAR,
+                TEXT_REAR_BALANCE, trimChoiceTextIds(), TEXT_REAR_BALANCE_HINT, INTERNAL_ID_CP20_REAR);
+            rear.setInfolineTextIdsDisabled(new int[]{ TEXT_TRIM_UPMIX_OFF_HINT });
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP20_REAR, rear);
+            cp20RearItem = rear;
+
+            cachedCp20Items = new MenuItemController[]{ upmix, surr, height, centre, rear };
         }
         addCachedItems(cachedCp20Items);
+    }
+
+    private MenuItemController centreManagementRow(int model, int internalId) {
+        MenuItemController row = createCheckboxRow(model, TEXT_CENTRE_MGMT, TEXT_CENTRE_MGMT_HINT, internalId);
+        SoundControlUi.registerScreenView(screen, model, row);
+        return row;
     }
 
     private void buildCp51Page() {
@@ -681,20 +735,43 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             int hLabel = amp512 ? TEXT_HEIGHT_EFFECT : refThreeDLabelId;
             int hHint = amp512 ? TEXT_HEIGHT_EFFECT_51_HINT : TEXT_THREE_D_HINT;
             MenuItemController height = createComboRow(SoundControlUi.MODEL_CP51_HEIGHT,
-                hLabel, heightChoiceTextIds(), hHint, INTERNAL_ID_CP51_HEIGHT);
+                hLabel, heightChoiceTextIds(amp512), hHint, INTERNAL_ID_CP51_HEIGHT);
             SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP51_HEIGHT, height);
 
-            cachedCp51Items = new MenuItemController[]{ surr, height };
+            MenuItemController centre = createComboRow(SoundControlUi.MODEL_CP51_CENTRE,
+                TEXT_CENTRE_BALANCE, trimChoiceTextIds(), TEXT_CENTRE_BALANCE_HINT, INTERNAL_ID_CP51_CENTRE);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP51_CENTRE, centre);
+
+            MenuItemController rear = createComboRow(SoundControlUi.MODEL_CP51_REAR,
+                TEXT_REAR_BALANCE, trimChoiceTextIds(), TEXT_REAR_BALANCE_HINT, INTERNAL_ID_CP51_REAR);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP51_REAR, rear);
+
+            if (amp512) {
+                MenuItemController cm = centreManagementRow(SoundControlUi.MODEL_CP51_CM, INTERNAL_ID_CP51_CM);
+                cachedCp51Items = new MenuItemController[]{ surr, height, cm, centre, rear };
+            } else {
+                cachedCp51Items = new MenuItemController[]{ surr, height, centre, rear };
+            }
         }
         addCachedItems(cachedCp51Items);
     }
 
     private void buildCp512Page() {
         if (cachedCp512Items == null) {
-            MenuItemController height = createComboRow(SoundControlUi.MODEL_CP512_HEIGHT,
-                TEXT_HEIGHT_LEVEL, heightChoiceTextIds(), TEXT_HEIGHT_LEVEL_HINT, INTERNAL_ID_CP512_HEIGHT);
-            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP512_HEIGHT, height);
-            cachedCp512Items = new MenuItemController[]{ height };
+            MenuItemController hbm = createCheckboxRow(SoundControlUi.MODEL_CP512_HBM,
+                TEXT_HEIGHT_BASS_MGMT, TEXT_HEIGHT_BASS_MGMT_HINT, INTERNAL_ID_CP512_HBM);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP512_HBM, hbm);
+
+            MenuItemController centre = createComboRow(SoundControlUi.MODEL_CP512_CENTRE,
+                TEXT_CENTRE_BALANCE, trimChoiceTextIds(), TEXT_CENTRE_BALANCE_HINT, INTERNAL_ID_CP512_CENTRE);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP512_CENTRE, centre);
+
+            MenuItemController rear = createComboRow(SoundControlUi.MODEL_CP512_REAR,
+                TEXT_REAR_BALANCE, trimChoiceTextIds(), TEXT_REAR_BALANCE_HINT, INTERNAL_ID_CP512_REAR);
+            SoundControlUi.registerScreenView(screen, SoundControlUi.MODEL_CP512_REAR, rear);
+
+            MenuItemController cm = centreManagementRow(SoundControlUi.MODEL_CP512_CM, INTERNAL_ID_CP512_CM);
+            cachedCp512Items = new MenuItemController[]{ hbm, cm, centre, rear };
         }
         addCachedItems(cachedCp512Items);
     }
@@ -716,11 +793,24 @@ final class SoundProcessingMenu implements SoundProcessingProfiles.UiListener {
             if (cp20HeightItem != null) {
                 cp20HeightItem.setEnabled(!SoundProcessingProfiles.isAmp512() || upmixOn);
             }
+            if (cp20CentreItem != null) cp20CentreItem.setEnabled(upmixOn);
+            if (cp20RearItem != null) cp20RearItem.setEnabled(upmixOn);
         } catch (Throwable ignored) {}
     }
 
-    private int[] heightChoiceTextIds() {
-        return refHeightChoiceIds;
+    private static int[] stockThreeDChoiceTextIds() {
+        return new int[]{ TEXT_OFF, TEXT_LOW, TEXT_MEDIUM, TEXT_HIGH };
+    }
+
+    private static int[] heightChoiceTextIds(boolean amp512) {
+        if (amp512) {
+            return new int[]{ TEXT_OFF, TEXT_DB_0, TEXT_DB_P3, TEXT_DB_P6 };
+        }
+        return stockThreeDChoiceTextIds();
+    }
+
+    private static int[] trimChoiceTextIds() {
+        return new int[]{ TEXT_DB_M3, TEXT_DB_0, TEXT_DB_P3 };
     }
 
     private MenuItemController createRotaryRow(final int modelId, int labelId, int hintId,

@@ -34,7 +34,7 @@ public final class CarplayBus {
     public static final int    MAGIC = 0x43504842;   /* "CPHB" */
     public static final int    HEADER_SIZE = 16;
     public static final int    MAX_PAYLOAD = 128 * 1024;
-    public static final int    MAX_TYPES = 0x0120;
+    public static final int    MAX_TYPES = 0x0128;
 
     /* flags */
     public static final int FLAG_STICKY = 0x01;
@@ -57,6 +57,7 @@ public final class CarplayBus {
     public static final int EVT_APPLINKS_CATALOG   = 0x0047; /* sticky text: state, n, a.<i> */
     public static final int EVT_APPLINKS_ICON      = 0x0048; /* text: bundle, hash, path */
     public static final int EVT_AUDIO_FORMAT       = 0x0049; /* sticky binary: [u8 fmt 0=none 1=2.0 2=5.1 3=5.1.2] */
+    public static final int EVT_DESTINATION        = 0x004A; /* non-sticky text: uid, name, lat, lon */
 
     /* commands Java -> hook (mirror bus_protocol.h) */
     public static final int CMD_SYNC_REQ       = 0x0100;   /* replay all sticky state       */
@@ -68,11 +69,12 @@ public final class CarplayBus {
     public static final int CMD_VEHICLE        = 0x0118;   /* LE [u8 ver=1][u8 valid][u16 speed cm/s][u8 gear][u16 range km][i16 temp 0.1C][u8 warn][u32 ms] */
     public static final int CMD_UPMIX          = 0x0119;   /* [u8 level 0 off..4 aggressive], MMI CarPlay settings "UpMix" */
     public static final int CMD_SPATIAL        = 0x011A;   /* [u8 enable 0=off 1=on], MMI "Spatial Audio" */
-    public static final int CMD_ALT_CFG        = 0x011B;   /* [u8 altscreen 0/1][u8 url_mode 0/1][u8 layout 0..2] */
+    public static final int CMD_ALT_CFG        = 0x011B;   /* [u8 altscreen 0/1][u8 url_mode 0/1][u8 layout 0..2][u8 map_view 0/1][u8 scale 0..2] */
     public static final int CMD_PINCH_INPUT    = 0x011C;   /* binary: [u32 BE tok][u8 op][4*u16 LE] */
     public static final int CMD_CURSOR_STATE   = 0x011D;   /* binary: [u8 flags][u16 LE x][u16 LE y][u8 alpha][4B rsvd=0] */
-    public static final int CMD_AUDIO_CFG      = 0x011E;   /* binary: [u8 height20 0/1][u8 height51 0/1] */
+    public static final int CMD_AUDIO_CFG      = 0x011E;   /* binary: [u8 h20 0/1][u8 h51 0/1][u8 hbm512 0/1][s8 c20 r20 c51 r51 c512 r512 dB][u8 cm51][u8 cm512] */
     public static final int CMD_APPLINKS_REFRESH = 0x011F; /* [u8 1] or ASCII bundleID */
+    public static final int CMD_AUDIO_TYPE_ACK   = 0x0120; /* [u8 audioType] responseUpdateMainAudioType ACK */
 
     public interface Listener {
         void onFrame(int type, int flags, byte[] payload, int len);
@@ -105,6 +107,7 @@ public final class CarplayBus {
 
     private volatile boolean running = false;
     private volatile int lifecycleGeneration;
+    private int retiringListeners = 0;
     private Thread ioThread;
     private Thread writerThread;
     private ServerSocket serverSocket;
@@ -139,17 +142,32 @@ public final class CarplayBus {
 
     public void stop() {
         Thread t, r, w;
+        DetachedConnection oldConn;
+        ServerSocket oldServer;
         synchronized (lock) {
             running = false;
             ++lifecycleGeneration;
-            closeConnectionLocked("stop");
-            if (serverSocket != null) { try { serverSocket.close(); } catch (IOException e) {} serverSocket = null; }
+            oldConn = detachConnectionLocked("stop");
+            oldServer = serverSocket; serverSocket = null;
+            if (oldServer != null) retiringListeners++;
             lock.notifyAll();                 /* wake the reader thread out of its wait() */
             synchronized (writeLock) { clearWriteQueueLocked(); writeLock.notifyAll(); }
             t = ioThread; ioThread = null;
             r = readerThread; readerThread = null;
             w = writerThread; writerThread = null;
         }
+        if (oldServer != null) {
+            try {
+                oldServer.close();
+            } catch (IOException e) {
+            } finally {
+                synchronized (lock) {
+                    retiringListeners--;
+                    lock.notifyAll();
+                }
+            }
+        }
+        closeDetached(oldConn);
         joinOther(t); joinOther(r); joinOther(w);
     }
 
@@ -217,6 +235,95 @@ public final class CarplayBus {
         synchronized (lock) { listeners[type] = null; }
     }
 
+    private static boolean isProtectedStateCommand(int type, byte[] payload, int off, int len) {
+        if (type == CMD_CURSOR_STATE) return len >= 1 && (payload[off] & 0x01) == 0; /* HIDE */
+        return type == CMD_ALT_ZONE || type == CMD_ALT_RGI || type == CMD_ALT_CFG
+            || type == CMD_UPMIX || type == CMD_SPATIAL || type == CMD_AUDIO_CFG
+            || type == CMD_TEL;
+    }
+
+    /** Purge queued CMD_PINCH_INPUT frames from the current connection whose 4-byte
+     *  HID token no longer matches activeToken so obsolete gestures cannot starve a
+     *  replacement phone on the same socket. */
+    public void dropStalePinchInputs(int generation, int activeToken) {
+        if (generation == 0) return;
+        synchronized (writeLock) {
+            int kept = 0;
+            for (int i = 0; i < writeCount; i++) {
+                int idx = (writeHead + i) % WRITE_QUEUE_CAPACITY;
+                PendingWrite p = writeQueue[idx];
+                writeQueue[idx] = null;
+                if (p != null && p.generation == generation && p.type == CMD_PINCH_INPUT
+                        && p.packet.length == HEADER_SIZE + 13) {
+                    int tok = getBE32(p.packet, HEADER_SIZE);
+                    if (tok != activeToken) continue;
+                }
+                writeQueue[(writeHead + kept) % WRITE_QUEUE_CAPACITY] = p;
+                kept++;
+            }
+            writeCount = kept;
+            writeTail = (writeHead + kept) % WRITE_QUEUE_CAPACITY;
+        }
+    }
+
+    /* Called only on a full ring under writeLock. A move without its press
+     * is ignored by pinch.c. Prefer losing a keepalive, obsolete-token pinch,
+     * intermediate position, or replaceable traffic over breaking a gesture or
+     * dropping one-shot state commands (cursor HIDE, ALT_ZONE, ALT_RGI).
+     * Audio ACKs still take highest precedence. */
+    private int evictionIndex(int type, byte[] payload, int len) {
+        int move = -1, replaceable = -1, protectedState = -1, press = -1, pressEdge = -1, edge = -1;
+        int previousMove = -1, superseded = -1, stalePinch = -1;
+        int incoming = type == CMD_PINCH_INPUT && len == 13 ? payload[4] : -1;
+        int incomingToken = incoming >= 0 ? getBE32(payload, 0) : 0;
+        boolean incomingProtected = isProtectedStateCommand(type, payload, 0, len);
+        for (int i = 0; i < writeCount; i++) {
+            PendingWrite p = writeQueue[(writeHead + i) % WRITE_QUEUE_CAPACITY];
+            if (p == null) return i;
+            if (p.type == CMD_AUDIO_TYPE_ACK) continue;
+            if (p.type != CMD_PINCH_INPUT || p.packet.length != HEADER_SIZE + 13) {
+                if (isProtectedStateCommand(p.type, p.packet, HEADER_SIZE, p.packet.length - HEADER_SIZE)) {
+                    if (protectedState < 0) protectedState = i;
+                } else if (replaceable < 0) {
+                    replaceable = i;
+                }
+                continue;
+            }
+            if (incoming >= 0 && getBE32(p.packet, HEADER_SIZE) != incomingToken) {
+                if (stalePinch < 0) stalePinch = i;
+                continue;
+            }
+            int op = p.packet[HEADER_SIZE + 4];
+            if (op == 3) return i;  // redundant heartbeat
+            if (op == 2) {
+                if (move < 0) move = i;
+                if (superseded < 0) superseded = previousMove;
+                previousMove = i;
+            } else {
+                previousMove = -1;
+                if (edge < 0) edge = i;
+                if (op == 1 && pressEdge < 0) pressEdge = i;
+                press = op == 1 ? i : -1;
+            }
+        }
+        if (stalePinch >= 0) return stalePinch;
+        if (incoming == 3) return -1; // keep the last real position
+        if (superseded >= 0) return superseded;
+        if (incoming == 2 && previousMove >= 0) return previousMove;
+        if (replaceable >= 0) return replaceable;
+        if (move >= 0 && (incoming == 0 || type == CMD_AUDIO_TYPE_ACK || incomingProtected)) return move;
+        // Only gesture boundaries, protected state commands and ACKs remain.
+        if (incoming == 0) return press;
+        // Never let protected state evict an orphan lift for an already-delivered press.
+        if (incomingProtected) return pressEdge;
+        if (type == CMD_AUDIO_TYPE_ACK) {
+            if (edge >= 0) return edge;
+            if (protectedState >= 0) return protectedState;
+            return 0;
+        }
+        return -1;
+    }
+
     /* caller holds lock (and verified running && out != null) */
     private boolean enqueueLocked(int type, int flags, byte[] payload, int len, int generation) {
         byte[] packet = new byte[HEADER_SIZE + len];
@@ -247,7 +354,15 @@ public final class CarplayBus {
             PendingWrite pending = new PendingWrite();
             putBE32(packet, 4, txSeq++);
             if (writeCount == WRITE_QUEUE_CAPACITY) {
-                PendingWrite dropped = writeQueue[writeHead];
+                int evictPos = evictionIndex(type, payload, len);
+                if (evictPos < 0) return false;
+                int evictIdx = (writeHead + evictPos) % WRITE_QUEUE_CAPACITY;
+                PendingWrite dropped = writeQueue[evictIdx];
+                for (int i = evictPos; i > 0; i--) {
+                    int dst = (writeHead + i) % WRITE_QUEUE_CAPACITY;
+                    int src = (writeHead + i - 1) % WRITE_QUEUE_CAPACITY;
+                    writeQueue[dst] = writeQueue[src];
+                }
                 writeQueue[writeHead] = null;
                 writeHead = (writeHead + 1) % WRITE_QUEUE_CAPACITY;
                 writeCount--;
@@ -323,9 +438,11 @@ public final class CarplayBus {
             } catch (IOException e) {
                 Log.w(TAG, "writer failed type=0x" + Integer.toHexString(pending.type)
                     + ": " + e.getMessage());
+                DetachedConnection oldConn = null;
                 synchronized (lock) {
-                    if (out == ownedOut) closeConnectionLocked("writer error");
+                    if (out == ownedOut) oldConn = detachConnectionLocked("writer error");
                 }
+                closeDetached(oldConn);
             }
         }
     }
@@ -341,6 +458,15 @@ public final class CarplayBus {
 
     public boolean sendBinary(int type, byte[] payload) {
         return send(type, FLAG_BINARY, payload, payload == null ? 0 : payload.length);
+    }
+
+    /** A subscription belongs only to the hook that requested it. Check and
+     *  enqueue under the same lock so a replacement cannot inherit the reply. */
+    public boolean sendBinaryForGeneration(int generation, int type, byte[] payload) {
+        synchronized (lock) {
+            if (generation == 0 || generation != connectionGeneration || !running || out == null) return false;
+            return sendBinary(type, payload);
+        }
     }
 
     /* ---- text payload parser (hook -> Java "key:type:val\n" frames) ---- */
@@ -460,21 +586,30 @@ public final class CarplayBus {
 
     private boolean openServerSocket(int lifecycle) {
         /* Bind and publication share the lifecycle lock: an obsolete binder
-         * must not briefly occupy the port and make the replacement fail. */
-        synchronized (lock) {
-            if (!isCurrentRun(lifecycle)) return false;
-            ServerSocket ss = null;
-            try {
-                ss = new ServerSocket();
-                ss.setReuseAddress(true);
-                ss.bind(new InetSocketAddress(InetAddress.getByName(HOST), port));
-                serverSocket = ss;
-                return true;
-            } catch (IOException e) {
-                if (ss != null) try { ss.close(); } catch (IOException closeError) { }
-                Log.e(TAG, "bind " + HOST + ":" + port + " failed: " + e.getMessage());
-                return false;
+         * must not briefly occupy the port and make the replacement fail.
+         * Also wait for any retiring stop() listener close before binding. */
+        ServerSocket failed = null;
+        try {
+            synchronized (lock) {
+                while (isCurrentRun(lifecycle) && retiringListeners > 0) {
+                    try { lock.wait(); } catch (InterruptedException e) { /* recheck */ }
+                }
+                if (!isCurrentRun(lifecycle)) return false;
+                ServerSocket ss = null;
+                try {
+                    ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.bind(new InetSocketAddress(InetAddress.getByName(HOST), port));
+                    serverSocket = ss;
+                    return true;
+                } catch (IOException e) {
+                    failed = ss;
+                    Log.e(TAG, "bind " + HOST + ":" + port + " failed: " + e.getMessage());
+                    return false;
+                }
             }
+        } finally {
+            if (failed != null) try { failed.close(); } catch (IOException closeError) { }
         }
     }
 
@@ -491,26 +626,33 @@ public final class CarplayBus {
             s.setKeepAlive(true);
             InputStream iin = s.getInputStream();
             OutputStream oout = s.getOutputStream();
+            DetachedConnection oldConn = null;
+            boolean installed;
             synchronized (lock) {
-                if (!isCurrentRun(lifecycle) || serverSocket != ss) {
-                    s.close(); return false;
-                }
-                /* A NEW connection PREEMPTS the current one: closing the old socket makes the reader's
-                 * blocked readFully() throw → it drops the stale/dead peer and picks up this live one.
-                 * Multiple hook instances or a half-open peer can therefore never wedge the bus. */
-                if (sock != null) closeConnectionLocked("preempted by new connection");
-                sock = s; in = iin; out = oout;
-                connectionGeneration++;
-                clearWriteQueue();
-                for (int t = 0; t < MAX_TYPES; t++) {
-                    byte[] sticky = stickyOutbound[t];
-                    if (sticky != null) {
-                        enqueueLocked(t, FLAG_BINARY | FLAG_STICKY | FLAG_REPLAY,
-                            sticky, sticky.length, connectionGeneration);
+                installed = isCurrentRun(lifecycle) && serverSocket == ss;
+                if (installed) {
+                    /* A NEW connection PREEMPTS the current one: closing the old socket makes the reader's
+                     * blocked readFully() throw → it drops the stale/dead peer and picks up this live one.
+                     * Multiple hook instances or a half-open peer can therefore never wedge the bus. */
+                    if (sock != null) oldConn = detachConnectionLocked("preempted by new connection");
+                    sock = s; in = iin; out = oout;
+                    connectionGeneration++;
+                    clearWriteQueue();
+                    for (int t = 0; t < MAX_TYPES; t++) {
+                        byte[] sticky = stickyOutbound[t];
+                        if (sticky != null) {
+                            enqueueLocked(t, FLAG_BINARY | FLAG_STICKY | FLAG_REPLAY,
+                                sticky, sticky.length, connectionGeneration);
+                        }
                     }
+                    lock.notifyAll();               /* wake the reader onto the new socket */
                 }
-                lock.notifyAll();               /* wake the reader onto the new socket */
             }
+            if (!installed) {
+                try { s.close(); } catch (IOException closeError) { }
+                return false;
+            }
+            closeDetached(oldConn);
             Log.i(TAG, "hook connected");
             return true;
         } catch (IOException e) {
@@ -555,7 +697,9 @@ public final class CarplayBus {
             }
             /* Only tear down if we still own the socket — if acceptOne preempted us, `sock` is already
              * the new one and must stay open for the next iteration. */
-            synchronized (lock) { if (sock == owned) closeConnectionLocked("reader exit"); }
+            DetachedConnection oldConn = null;
+            synchronized (lock) { if (sock == owned) oldConn = detachConnectionLocked("reader exit"); }
+            closeDetached(oldConn);
         }
     }
 
@@ -582,13 +726,31 @@ public final class CarplayBus {
         }
     }
 
+    private static final class DetachedConnection {
+        final InputStream in;
+        final OutputStream out;
+        final Socket sock;
+        DetachedConnection(InputStream in, OutputStream out, Socket sock) {
+            this.in = in; this.out = out; this.sock = sock;
+        }
+    }
+
     /* caller holds lock */
-    private void closeConnectionLocked(String why) {
+    private DetachedConnection detachConnectionLocked(String why) {
         if (sock != null) Log.i(TAG, "closing connection (" + why + ")");
         for (int i = 0; i < MAX_TYPES; i++) unheard[i] = null;   /* that hook's state is gone */
-        if (in   != null) { try { in.close();   } catch (IOException e) {} in = null; }
-        if (out  != null) { try { out.close();  } catch (IOException e) {} out = null; }
-        if (sock != null) { try { sock.close(); } catch (IOException e) {} sock = null; }
+        InputStream oldIn = in; in = null;
+        OutputStream oldOut = out; out = null;
+        Socket oldSock = sock; sock = null;
+        if (oldIn == null && oldOut == null && oldSock == null) return null;
+        return new DetachedConnection(oldIn, oldOut, oldSock);
+    }
+
+    private static void closeDetached(DetachedConnection d) {
+        if (d == null) return;
+        if (d.in   != null) { try { d.in.close();   } catch (IOException e) {} }
+        if (d.out  != null) { try { d.out.close();  } catch (IOException e) {} }
+        if (d.sock != null) { try { d.sock.close(); } catch (IOException e) {} }
     }
 
     /* ---- byte helpers ---- */

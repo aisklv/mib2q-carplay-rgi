@@ -233,9 +233,11 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
     hook=hook.resolve()
     if not hook.is_relative_to((ROOT/'build').resolve()):
         raise ValueError('receiver hook must be a local build artifact')
-    if paired_altscreen and (not hook.is_file() or
-            b"paired stream 111 QEMU: fresh authenticated key claimed" not in hook.read_bytes()):
-        raise ValueError("build the dedicated WIRELESS_ALT_QEMU hook before enabling paired AltScreen")
+    if paired_altscreen:
+        hook_bytes = hook.read_bytes() if hook.is_file() else b""
+        if (b"CP_QEMU_CAPTURE_ONLY" not in hook_bytes or
+                b"paired stream 111: fresh authenticated key claimed" not in hook_bytes):
+            raise ValueError("build the dedicated WIRELESS_ALT_QEMU hook before enabling paired AltScreen")
     capture.IMAGE, capture.OUT = image, OUT
     original_manifest, original_docker = capture.make_manifest, capture.docker
     def manifest(*args, **kwargs):
@@ -305,7 +307,7 @@ def build(image: str, pairing: bool = False, media: bool = False, software_mfi: 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("build", "start", "stop", "status", "info"))
-    parser.add_argument("--image", default="qnx65-armv7-toolchain:8.5")
+    parser.add_argument("--image", default="qnx65-armv7-toolchain:latest")
     parser.add_argument("--transport", choices=("user", "socket", "vmnet", "linux"), default="user")
     parser.add_argument("--trace-network", action="store_true", help="start the owned diagnostic QEMU with bounded TCP/USB stage timestamps")
     parser.add_argument("--lab-dir", type=Path, help="receiver artifacts inside the owned build tree")

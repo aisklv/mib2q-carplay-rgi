@@ -7,7 +7,7 @@ vphone and full-MHI2Q stands are not touched) and checks, inside the guest:
   1. the graft candidate loads: the ELF with the inplace PHDR table + R+X hook
      segment is accepted by the real QNX 6.5 loader;
   2. the spawn-injection contour: a parent preloaded with si_adapter.so calls
-     QNX spawn(); ABI 1 injects the explicit wireless fixture override; ABI 2
+     QNX spawn(); ABI 1 injects the explicit wireless fixture override; ABI 3
      selects wired before native WLAN admission. The other child stays clean;
   3. the candidate SI boots far enough for the adapter to publish the slot
      table (STATUS published=1) and an ENQ NOOP job travels the SI controller
@@ -136,9 +136,22 @@ def build_guest_and_ifs(candidate_override: str | None = None,
         artifact_dir / "smartphone_integrator.si_wireless_stage1")
     # Use the same production adapter as HU, never an older diagnostic shim.
     adapter = artifact_dir / "libsi_adapter.so"
-    if not cand.exists() or not adapter.exists():
-        raise SystemExit("build the candidate and adapter first "
-                         "(build_candidate.py --apply; build_si_adapter.sh)")
+    if not adapter.exists():
+        raise SystemExit("build the adapter first "
+                         f"(bash wireless/si/build_si_adapter.sh{' --stage2' if stage2 else ''})")
+    if stage2 and not candidate_override:
+        # Always generate the ABI-3 stage2 candidate from stock SI via
+        # si_wireless_patcher.py (never pick up a stale legacy ABI-2
+        # smartphone_integrator.si_wireless_stage1 left in artifact_dir).
+        stock_si = FW / "MU1316-appimg/eso/bin/apps/smartphone_integrator"
+        cand = WORK / "smartphone_integrator.si_wireless_abi3"
+        subprocess.run(
+            [sys.executable, str(REPO / "deploy/binpatch/si_wireless_patcher.py"),
+             "patch", str(stock_si), str(cand)],
+            check=True,
+        )
+    if not cand.exists():
+        raise SystemExit("build the candidate first (build_candidate.py --apply)")
 
     fw = "/audi/" + str(FW.relative_to(AUDI))
     stage_dir = "/src/build/si-wireless-stage1"
@@ -405,7 +418,7 @@ def build_guest_and_ifs(candidate_override: str | None = None,
                            carplay_coded=carplay_coded,
                            rcc_fec_fixture=rcc_fec_fixture)
         (WORK / "payloads.json").write_text(json.dumps(payloads, indent=2) + "\n")
-    if rcc_fec_fixture:
+    if rcc_fec_fixture and carplay_coded:
         from qemu_si_dio import extend as extend_dio
         buildfile = extend_dio(buildfile, WORK, FW, REPO, payloads, receiver_hook, peer_health, integrated)
         (WORK / "payloads.json").write_text(json.dumps(payloads, indent=2) + "\n")
@@ -429,7 +442,7 @@ def build_guest_and_ifs(candidate_override: str | None = None,
         ("si_qemu_control_probe.c", "si_qemu_control_probe",
          "-DSI_STAGE2 /src/wireless/si/si_wire.c -lsocket"),
         ("si_live_probe.c", "si_live_probe",
-         f"-I/src/wireless/si -I/src/{artifact_dir.relative_to(REPO)} /src/wireless/si/si_runtime_guard.c"),
+         f"{'-DSI_STAGE2 ' if stage2 else ''}-I/src/wireless/si -I/src/{artifact_dir.relative_to(REPO)} /src/wireless/si/si_runtime_guard.c"),
         ("si_mprotect_probe.c", "si_mprotect_probe", ""),
         ("si_stage1_client.c", "si_stage1_client", "-lsocket"),
         ("si_spawn_env_test.c", "si_spawn_env_test", ""),
@@ -450,7 +463,7 @@ def build_guest_and_ifs(candidate_override: str | None = None,
                      FW / "MU1316-appimg/eso/bin/broker", FW / "MU1316-appimg/eso/bin/servicemgrmibhigh"]
     }
     build_receipt = {
-        "abi": 2 if stage2 else 1, "no_adapter": no_adapter,
+        "abi": 3 if stage2 else 1, "no_adapter": no_adapter,
         "vehicle_providers": vehicle_providers,
         "carplay_coded": carplay_coded,
         "rcc_fec_fixture": rcc_fec_fixture,
@@ -540,7 +553,7 @@ def acceptance_markers(stage2: bool, no_adapter: bool,
                        rcc_fec_fixture: bool = False) -> dict[str, str]:
     markers = dict(MARKERS)
     if stage2:
-        # Before publication no native WLAN context exists: ABI 2 must select
+        # Before publication no native WLAN context exists: ABI 3 must select
         # wired for the matched fixture child. It cannot blindly inject WLAN.
         markers["spawn_contour_ok"] = "CHILDENV:CARPLAY_DIO_OWNER_MODE=wired"
         markers["native_discovery"] = "SI-NATIVE: discovery/replay/rename/remove/reconnect/stale PASS"
@@ -566,7 +579,7 @@ def acceptance_markers(stage2: bool, no_adapter: bool,
             # Truthful decode of this car's data: usb mode 3, CarPlay bit 0.
             markers["native_vehicle_values"] = "SI-NATIVE: configuration usb_mode=3 carplay_coding=0"
             markers["native_coding_gate_denies"] = "not granted by Coding"
-    if rcc_fec_fixture:
+    if rcc_fec_fixture and carplay_coded:
         markers.pop("native_admission_refusal", None)
         markers.pop("native_coding_gate_passes", None)
         markers.update({
@@ -583,6 +596,13 @@ def acceptance_markers(stage2: bool, no_adapter: bool,
             "mdns_preserved": "SI-NATIVE: external mDNS preserved PASS",
             "dio_cancel": "SI-NATIVE: SI-owned DIO cancel PASS",
             "dio_reconnect": "SI-NATIVE: SI-owned DIO reconnect identity and cleanup PASS",
+        })
+    elif rcc_fec_fixture:
+        # FEC granted via RCC peer, coding still 0 (issue #193 SI_DENIED_CODING=8).
+        markers.update({
+            "native_fec_grants_coding_denies": "carplay_coding=0 fec_carplay=1 fec_usb=1",
+            "rcc_peer_native_comm": "SI-FEC-PEER: updateFECs sent count=",
+            "native_denied_coding_code": "SI-NATIVE: op=4 req=5 result=8 ",
         })
     return markers
 
@@ -609,7 +629,7 @@ def evaluate(log: str, stage2: bool = False, no_adapter: bool = False,
             line = next(l for l in log.splitlines() if bad in l)
             print(f"[FAIL] no loader fatal: {bad!r} — {line.strip()[:200]}")
             failures.append(f"loader:{bad}")
-    if rcc_fec_fixture:
+    if rcc_fec_fixture and carplay_coded:
         for forbidden in ("TIMEOUT_STARTUP", "CinemoErrorFileOpen", "SI transport guard rejected", "[CIAP2ServiceCinemo] onJob_connect", "[CDIOManager] restartMdnsd :"):
             if forbidden in log: failures.append("dio:" + forbidden)
         status = re.findall(r"CLIENT: FINAL STATUS \[([^\r\n]*)", log)
@@ -621,7 +641,7 @@ def evaluate(log: str, stage2: bool = False, no_adapter: bool = False,
     if failures:
         print(f"FAILURES: {failures}")
         return 1
-    print(f"SI ABI {2 if stage2 else 1} QEMU {'fallback startup' if no_adapter else 'native acceptance'}: PASS")
+    print(f"SI ABI {3 if stage2 else 1} QEMU {'fallback startup' if no_adapter else 'native acceptance'}: PASS")
     return 0
 
 
@@ -637,7 +657,7 @@ def main() -> int:
     ap.add_argument("--debug-broker", action="store_true", help="external broker snapshot with network/PPS")
     ap.add_argument("--with-services", action="store_true", help="keep network/PPS/broker in SI diagnostic")
     ap.add_argument("--service-manager", action="store_true", help="native SM spawns SI and sends init/run")
-    ap.add_argument("--stage2", action="store_true", help="ABI 2 production adapter, persistence and random driver")
+    ap.add_argument("--stage2", action="store_true", help="ABI 3 production adapter, persistence and random driver")
     ap.add_argument("--vehicle-providers", action="store_true",
                     help="diagnostic native persistence/diagnosis/FEC with copied vehicle data; requires --stage2")
     ap.add_argument("--carplay-coded", action="store_true",
@@ -652,13 +672,13 @@ def main() -> int:
     ap.add_argument("--peer-health", action="store_true",
                     help="independent paired native timing peer; requires --rcc-fec-fixture")
     args = ap.parse_args()
-    if args.peer_health and not args.rcc_fec_fixture:
-        ap.error("--peer-health requires --rcc-fec-fixture")
-    if args.rcc_fec_fixture and not (args.vehicle_providers and args.carplay_coded):
-        ap.error("--rcc-fec-fixture requires --vehicle-providers --carplay-coded")
+    if args.peer_health and not (args.rcc_fec_fixture and args.carplay_coded):
+        ap.error("--peer-health requires --rcc-fec-fixture --carplay-coded")
+    if args.rcc_fec_fixture and not args.vehicle_providers:
+        ap.error("--rcc-fec-fixture requires --vehicle-providers")
     if args.receiver_hook:
-        if not args.rcc_fec_fixture:
-            ap.error("--receiver-hook requires --rcc-fec-fixture")
+        if not (args.rcc_fec_fixture and args.carplay_coded):
+            ap.error("--receiver-hook requires --rcc-fec-fixture --carplay-coded")
         args.receiver_hook=args.receiver_hook.resolve()
         if not args.receiver_hook.is_file():
             ap.error("--receiver-hook must name an existing ELF")
@@ -688,7 +708,7 @@ def main() -> int:
                             rcc_fec_fixture=args.rcc_fec_fixture,
                             receiver_hook=args.receiver_hook, peer_health=args.peer_health)
     built = json.loads((WORK / "build-receipt.json").read_text())
-    if (built["abi"] != (2 if args.stage2 else 1) or built["no_adapter"] != args.no_adapter or
+    if (built["abi"] != (3 if args.stage2 else 1) or built["no_adapter"] != args.no_adapter or
         built["native_service_manager"] != service_manager or
         built.get("vehicle_providers", False) != args.vehicle_providers or
         built.get("carplay_coded", False) != args.carplay_coded or
@@ -702,7 +722,7 @@ def main() -> int:
         source_hash=hashlib.sha256(args.receiver_hook.read_bytes()).hexdigest()
         if built['payloads']['dio_libcarplay_hook.so']['sha256'] != source_hash:
             raise SystemExit("receiver hook changed; rebuild before starting the fixture")
-    log = run_qemu(args.timeout, dio_network=args.rcc_fec_fixture)
+    log = run_qemu(args.timeout, dio_network=args.rcc_fec_fixture and args.carplay_coded)
     if args.diagnose or args.debug_broker:
         print("\n".join(line for line in log.splitlines() if "SI-DEBUG:" in line or "SI-DEBUG DONE" in line))
         return 0 if "=== SI-DEBUG DONE ===" in log else 1
@@ -732,7 +752,7 @@ def main() -> int:
                                    "native HMI/AltScreen/media", "USB device lifecycle",
                                    "late ASI event source correlation", "automatic orphan recovery"]})
     receipt["checks"].update(health_checks)
-    if args.rcc_fec_fixture:
+    if args.rcc_fec_fixture and args.carplay_coded:
         receipt["dio_inputs"] = json.loads((WORK / "dio-inputs.json").read_text())
         receipt["native_receiver_lifecycle"] = "real SI-owned DIO, ASI, /info, CPRX v3, cancel/reconnect"
         receipt["bootstrap_peer"] = "SIW2 C test peer; physical Bluetooth and full Rust bootstrap not exercised"

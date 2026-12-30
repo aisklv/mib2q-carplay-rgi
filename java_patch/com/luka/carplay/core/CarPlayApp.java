@@ -36,7 +36,8 @@ public final class CarPlayApp {
     private static final VehicleDataModule vehicleData = new VehicleDataModule();
     /* Modules, in start order. */
     private static final Module[] MODULES = new Module[] {
-        new AltScreenModule(), new RgdModule(), new SteeringWheelInputModule(), vehicleData
+        new AltScreenModule(), new RgdModule(), new SteeringWheelInputModule(), vehicleData,
+        new DestinationSharingModule()
     };
 
     private static final Object lock = new Object();
@@ -259,7 +260,13 @@ public final class CarPlayApp {
                     break;
                 }
             }
+            if (lifecycleGeneration != generation) return;
         }
+        /* Share the existing teardown deadline, outside the lifecycle lock. */
+        try {
+            if (!com.luka.carplay.applinks.AppLinksManager.getInstance().flushUntil(deadline))
+                Log.w(TAG, "AppLinks save incomplete at teardown");
+        } catch (Throwable t) { Log.w(TAG, "AppLinks teardown: " + t); }
     }
 
 
@@ -317,6 +324,8 @@ public final class CarPlayApp {
                     catch (Throwable t) { Log.w(TAG, "cursor disconnect: " + t); }
                     try { ConsoleKeyCarPlay.uninstall(framework()); }
                     catch (Throwable t) { Log.w(TAG, "console keys uninstall: " + t); }
+                    try { ConsoleKeyCarPlay.resetScreenOwnership(); }
+                    catch (Throwable t) { Log.w(TAG, "screen owner reset on deactivate: " + t); }
                     // Disconnect need not produce another HMI/parking callback.
                     // Restore the OPS screen and APS drawer on the lifecycle
                     // worker, outside the hot device callback/state lock.

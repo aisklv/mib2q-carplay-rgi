@@ -12,6 +12,10 @@ pub const SYNTHETIC_START_TIMEOUT_MS: u64 = 30_000;
 /* Must exceed first-time Wi-Fi join + SRP-6a 3072-bit pair-setup/verify (~15-18 s
  * under QEMU TCG or cold iOS join) while staying under SI's 55 s idle-teardown. */
 pub const AWAITING_MEDIA_TIMEOUT_MS: u64 = 25_000;
+/// Bounded window after a 0x4E0D Wi-Fi toggle during an active session: if the
+/// receiver reports Ended/Restarted within this window, immediately resume the
+/// restored offer; if the session survives longer, expire the stale intent.
+pub const RESUME_AFTER_END_WINDOW_MS: u64 = 30_000;
 pub const MAX_CONNECT_ATTEMPTS: u8 = 3;
 const MAX_SI_BUSY_RETRIES: u8 = 5;
 #[cfg(any(test, target_os = "nto"))]
@@ -189,6 +193,7 @@ pub struct LostLinkRecovery {
     attempts: u8,
     due: u64,
     starting_since: u64,
+    awaiting_media_since: Option<u64>,
     uap_cooldown_until: u64,
     synthetic_generation: u32,
 }
@@ -213,6 +218,7 @@ impl Default for LostLinkRecovery {
             attempts: 0,
             due: 0,
             starting_since: 0,
+            awaiting_media_since: None,
             uap_cooldown_until: 0,
             synthetic_generation: 0x8000_0000,
         }
@@ -230,6 +236,7 @@ impl LostLinkRecovery {
         self.starting = false;
         self.active_gen = None;
         self.active_peer = None;
+        self.awaiting_media_since = None;
         self.session_streamed = false;
         self.watching = true;
         self.attempts = 0;
@@ -257,6 +264,7 @@ impl LostLinkRecovery {
         self.starting = false;
         self.active_gen = None;
         self.active_peer = None;
+        self.awaiting_media_since = None;
         self.session_streamed = false;
         self.watching = false;
         self.attempts = 0;
@@ -341,8 +349,15 @@ impl LostLinkRecovery {
             )
     }
 
+    pub fn mark_connecting(&mut self, generation: u32) {
+        if self.active_gen == Some(generation) {
+            self.awaiting_media_since = None;
+        }
+    }
+
     pub fn mark_streaming(&mut self, generation: u32) {
         if self.active_gen == Some(generation) {
+            self.awaiting_media_since = None;
             self.session_streamed = true;
         }
     }
@@ -451,6 +466,7 @@ impl LostLinkRecovery {
     pub fn clear_active(&mut self) {
         self.active_gen = None;
         self.active_peer = None;
+        self.awaiting_media_since = None;
     }
 
     /// Forget a peer deleted from MMI Connection Manager: purge it from
@@ -588,6 +604,10 @@ impl LostLinkRecovery {
     }
 
     pub fn start_succeeded(&mut self, generation: u32) -> Option<PeerIdentity> {
+        self.start_succeeded_at(generation, 0)
+    }
+
+    pub fn start_succeeded_at(&mut self, generation: u32, now: u64) -> Option<PeerIdentity> {
         if !self.starting || generation != self.synthetic_generation {
             return None;
         }
@@ -596,10 +616,38 @@ impl LostLinkRecovery {
         self.manual_priority = false;
         self.session_streamed = false;
         self.active_gen = Some(generation);
+        self.awaiting_media_since = Some(now);
         if self.active_peer.is_none() {
             self.active_peer = self.peers.first().cloned();
         }
         self.active_peer.clone()
+    }
+
+    /// Guard a synthetic SI session whose `/ctrl-int/1/connect` was accepted
+    /// (or ignored by the phone) but never progressed to `Connecting` or
+    /// `Streaming`, instead of waiting for SI's ~60 s idle teardown.
+    pub fn awaiting_media_timed_out(&mut self, now: u64) -> Option<u32> {
+        let gen_id = self.active_gen?;
+        let since = self.awaiting_media_since?;
+        if self.session_streamed || now.saturating_sub(since) < AWAITING_MEDIA_TIMEOUT_MS {
+            return None;
+        }
+        self.awaiting_media_since = None;
+        self.active_gen = None;
+        self.active_peer = None;
+        if !self.peers.is_empty() && self.attempts < LOST_LINK_MAX_ATTEMPTS {
+            let schedule = if self.cold_start {
+                &COLD_START_BACKOFF_MS
+            } else {
+                &LOST_LINK_BACKOFF_MS
+            };
+            let next_idx = (self.attempts as usize).min(schedule.len() - 1);
+            self.due = now.saturating_add(schedule[next_idx]);
+            self.armed = true;
+        } else {
+            self.manual_priority = false;
+        }
+        Some(gen_id)
     }
 
     pub fn probe_failed(&mut self, generation: u32, denied: bool) {
@@ -683,7 +731,10 @@ fn read_policy(path: &Path) -> Option<Policy> {
                 policy.last_used = Some(v.to_string());
             }
         } else if let Some(v) = line.strip_prefix("known=") {
-            if v.starts_with("bt:") && v.len() == 20 && !policy.known.iter().any(|k| k == v) {
+            if v.starts_with("bt:")
+                && v.len() == 20
+                && !policy.known.iter().any(|k| k.eq_ignore_ascii_case(v))
+            {
                 policy.known.push(v.to_string());
             }
         } else if let Some(v) = line.strip_prefix("denied=") {
@@ -870,7 +921,11 @@ pub fn read_eligible_peers(path: &Path) -> Vec<PeerIdentity> {
     let names = load_peer_names(path);
     let mut out = Vec::new();
     let mut push_if = |key: &str| {
-        if eligible(&policy, key) && !out.iter().any(|p: &PeerIdentity| p.key == key) {
+        if eligible(&policy, key)
+            && !out
+                .iter()
+                .any(|p: &PeerIdentity| p.key.eq_ignore_ascii_case(key))
+        {
             out.push(PeerIdentity {
                 key: key.to_string(),
                 name: resolve_peer_name(key, None, &names),
@@ -902,7 +957,11 @@ pub fn wired_release_peers(
     let names = load_peer_names(path);
     let mut out = Vec::new();
     let mut push_key = |key: &str| {
-        if eligible(&policy, key) && !out.iter().any(|p: &PeerIdentity| p.key == key) {
+        if eligible(&policy, key)
+            && !out
+                .iter()
+                .any(|p: &PeerIdentity| p.key.eq_ignore_ascii_case(key))
+        {
             out.push(PeerIdentity {
                 key: key.to_string(),
                 name: resolve_peer_name(key, remembered, &names),
@@ -1030,6 +1089,7 @@ pub struct Recovery {
     busy_retries: u8,
     last_start_failed: bool,
     awaiting_media_since: u64,
+    resume_after_end_until: Option<u64>,
 }
 impl Default for Recovery {
     fn default() -> Self {
@@ -1045,6 +1105,7 @@ impl Default for Recovery {
             busy_retries: 0,
             last_start_failed: false,
             awaiting_media_since: 0,
+            resume_after_end_until: None,
         }
     }
 }
@@ -1078,6 +1139,7 @@ impl Recovery {
         self.stage = Stage::Starting;
         self.probing = false;
         self.deferred = false;
+        self.resume_after_end_until = None;
         self.connect_attempts = 0;
         self.busy_retries = 0;
         self.last_start_failed = false;
@@ -1097,9 +1159,26 @@ impl Recovery {
             self.stage = Stage::Blocked;
             self.probing = false;
             self.deferred = true;
+            self.resume_after_end_until = None;
         } else if matches!(self.stage, Stage::Blocked | Stage::AwaitPeer) {
             self.probing = false;
             self.deferred = true;
+            self.resume_after_end_until = None;
+        }
+    }
+    /// The phone lost and regained Wi-Fi before the receiver noticed: if the
+    /// session still counted as running ends within `RESUME_AFTER_END_WINDOW_MS`,
+    /// promote the offer to deferred so it resumes immediately. If the session
+    /// survives longer, is preempted (`Blocked`), or `AwaitingMedia` exhausts,
+    /// the bounded intent expires cleanly instead of firing a stale restart.
+    pub fn resume_after_end(&mut self, generation: u32, now: u64) {
+        if self.generation == Some(generation)
+            && matches!(
+                self.stage,
+                Stage::AwaitingMedia | Stage::Connecting | Stage::Streaming | Stage::Draining
+            )
+        {
+            self.resume_after_end_until = Some(now.saturating_add(RESUME_AFTER_END_WINDOW_MS));
         }
     }
     /// True while the current RFCOMM generation is in `Stage::Starting`.
@@ -1147,6 +1226,7 @@ impl Recovery {
         let reply = self.template.clone()?;
         self.stage = Stage::Starting;
         self.deferred = false;
+        self.resume_after_end_until = None;
         self.probing = false;
         self.connect_attempts = 0;
         self.busy_retries = 0;
@@ -1221,6 +1301,7 @@ impl Recovery {
             self.stage = Stage::AwaitPeer;
             self.due = now.saturating_add(2000);
             self.probing = false;
+            self.resume_after_end_until = None;
             return ConnectRetryAction::None;
         }
         if self.connect_attempts < MAX_CONNECT_ATTEMPTS - 1 {
@@ -1240,6 +1321,7 @@ impl Recovery {
         }
         self.stage = Stage::AwaitPeer;
         self.probing = false;
+        self.resume_after_end_until = None;
         self.due = now.saturating_add(5_000);
         ConnectRetryAction::Exhausted
     }
@@ -1252,23 +1334,29 @@ impl Recovery {
         let next = match phase {
             ReceiverPhase::Connecting => {
                 self.deferred = false;
+                self.resume_after_end_until = None;
                 self.last_start_failed = false;
                 Stage::Connecting
             }
             ReceiverPhase::Streaming => {
                 self.connect_attempts = 0;
                 self.deferred = false;
+                self.resume_after_end_until = None;
                 self.last_start_failed = false;
                 Stage::Streaming
             }
             ReceiverPhase::Draining => Stage::Draining,
             ReceiverPhase::Blocked => {
                 self.bound_reply = None;
+                self.resume_after_end_until = None;
                 self.last_start_failed = false;
                 Stage::Blocked
             }
             ReceiverPhase::Ended | ReceiverPhase::Restarted => {
                 self.bound_reply = None;
+                if self.resume_after_end_until.take().is_some_and(|until| now <= until) {
+                    self.deferred = true;
+                }
                 Stage::AwaitPeer
             }
             _ => return false,
@@ -1341,6 +1429,7 @@ impl Recovery {
         let reply = self.template.clone()?;
         self.stage = Stage::Starting;
         self.deferred = false;
+        self.resume_after_end_until = None;
         self.probing = false;
         self.connect_attempts = 0;
         self.busy_retries = 0;
@@ -1359,6 +1448,7 @@ impl Recovery {
         let reply = self.template.clone()?;
         self.stage = Stage::Starting;
         self.deferred = false;
+        self.resume_after_end_until = None;
         self.probing = false;
         self.connect_attempts = 0;
         self.busy_retries = 0;
@@ -1781,5 +1871,28 @@ mod tests {
             r.awaiting_media_tick(5, 108_000, true),
             ConnectRetryAction::RetryConnect(_)
         ));
+    }
+
+    #[test]
+    fn synthetic_awaiting_media_timeout_clears_idle_session_and_respects_connecting() {
+        let mut ll = LostLinkRecovery::default();
+        let peer = PeerIdentity::from_sdk_address([1, 2, 3, 4, 5, 6]);
+        ll.arm_cold_start(peer, 0);
+        let (g1, _) = ll.probe_due_peers(2_000).unwrap();
+        let _ = ll.probe_reachable_peer(g1, None, 2_100).unwrap();
+        let _ = ll.start_succeeded_at(g1, 3_000).unwrap();
+
+        assert_eq!(ll.awaiting_media_timed_out(3_000 + AWAITING_MEDIA_TIMEOUT_MS - 1), None);
+        assert_eq!(ll.active_generation(), Some(g1));
+        assert_eq!(ll.awaiting_media_timed_out(3_000 + AWAITING_MEDIA_TIMEOUT_MS), Some(g1));
+        assert_eq!(ll.active_generation(), None);
+        // Re-armed within the 3-attempt budget for attempt 2.
+        let (g2, _) = ll.probe_due_peers(3_000 + AWAITING_MEDIA_TIMEOUT_MS + 6_000).unwrap();
+        let _ = ll.probe_reachable_peer(g2, None, 40_000).unwrap();
+        let _ = ll.start_succeeded_at(g2, 41_000).unwrap();
+        // Once Connecting arrives, awaiting_media timeout is disarmed.
+        ll.mark_connecting(g2);
+        assert_eq!(ll.awaiting_media_timed_out(41_000 + AWAITING_MEDIA_TIMEOUT_MS + 60_000), None);
+        assert_eq!(ll.active_generation(), Some(g2));
     }
 }

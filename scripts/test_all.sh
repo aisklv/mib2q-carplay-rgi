@@ -58,6 +58,7 @@ trap 'rm -rf "$LOG_DIR"' EXIT
 PASS=0
 FAIL=0
 SKIP=0
+NESTED_SKIP=0
 FAILED_NAMES=()
 
 run_step() {
@@ -71,6 +72,11 @@ run_step() {
         dt=$((t1 - t0))
         printf '  [PASS] %-44s (%2ds)\n' "$name" "$dt"
         PASS=$((PASS + 1))
+        # Nested suites can pass with partial coverage. Preserve those details.
+        while IFS= read -r line; do
+            printf '         | %s\n' "$line"
+            NESTED_SKIP=$((NESTED_SKIP + 1))
+        done < <(grep -E '(^|[[:space:]])SKIP([[:space:]]|$)' "$log")
     else
         local rc=$?
         t1=$(date +%s)
@@ -95,13 +101,14 @@ run_graft_dial_retry() {
     if command -v clang >/dev/null 2>&1; then
         clang -m32 -O1 -g -Wall -Wextra -fsanitize=address,undefined \
             -DMHI2Q_GRAFT_DYNAMIC -DMHI2Q_GRAFT_HOST_TEST \
-            wireless/graft/test_dial_retry.c wireless/graft/eir.c -o "$out_asan"
-        "$out_asan"
+            wireless/graft/test_dial_retry.c wireless/graft/eir.c -o "$out_asan" || return
+        "$out_asan" || return
     fi
     gcc -m32 -O2 -Wall -Wextra -Werror -Wno-return-type \
         -DMHI2Q_GRAFT_DYNAMIC -DMHI2Q_GRAFT_HOST_TEST \
-        wireless/graft/test_dial_retry.c wireless/graft/eir.c -o "$out_gcc"
-    "$out_gcc"
+        wireless/graft/test_dial_retry.c wireless/graft/eir.c -o "$out_gcc" || return
+    "$out_gcc" || return
+    "$out_gcc" --bridge-trace > "$LOG_DIR/rfcomm-bridge.trace"
 }
 
 for group in "${SELECTED_GROUPS[@]}"; do
@@ -114,6 +121,7 @@ for group in "${SELECTED_GROUPS[@]}"; do
             run_step "check_model_settings" python3 scripts/check_model_settings.py \
                 deploy/smartphone_integrator/carplay.env models/*/settings.json
             run_step "mhi2q_lab_installer_zip" python3 -m unittest tests/carplay_lab/mhi2q/test_run.py
+            run_step "mhi2q_lab_ui_e2e_unit" python3 -m unittest tests.carplay_lab.mhi2q.test_ui_e2e
             ;;
         amp)
             for t in \
@@ -135,6 +143,7 @@ for group in "${SELECTED_GROUPS[@]}"; do
             run_step "run_tests.sh (hook + audio + installers)" sh scripts/run_tests.sh
             run_step "apac_decoder check" make -C apac_decoder check
             run_step "test_hook_audio" bash scripts/test_hook_audio.sh
+            run_step "test_decoder_optimize_site" bash scripts/test_decoder_optimize_site.sh
             ;;
         renderers)
             if [ "$FAST" -eq 1 ]; then
@@ -157,10 +166,14 @@ for group in "${SELECTED_GROUPS[@]}"; do
             run_step "test_touch_cursor" bash scripts/test_touch_cursor.sh
             ;;
         wireless)
-            run_step "daemon cargo check + test" bash -c \
+            run_step "graft test_dial_retry (ASan+GCC)" run_graft_dial_retry
+            bridge_trace=""
+            if [ -s "$LOG_DIR/rfcomm-bridge.trace" ]; then
+                bridge_trace="$LOG_DIR/rfcomm-bridge.trace"
+            fi
+            run_step "daemon cargo check + test" env "CP_RFCOMM_BRIDGE_TRACE=$bridge_trace" bash -c \
                 'cargo check --manifest-path wireless/daemon/Cargo.toml --all-targets --features software-mfi-test && cargo test --manifest-path wireless/daemon/Cargo.toml --features software-mfi-test'
             run_step "test_software_mfi" python3 scripts/test_software_mfi.py --out "$LOG_DIR/software-mfi-validation"
-            run_step "graft test_dial_retry (ASan+GCC)" run_graft_dial_retry
             run_step "graft test_eir" python3 wireless/graft/test_eir.py
             run_step "test_wireless_hook_contract" python3 tests/test_wireless_hook_contract.py
             run_step "test_wireless_audio_codec" python3 tests/test_wireless_audio_codec.py
@@ -187,19 +200,22 @@ for group in "${SELECTED_GROUPS[@]}"; do
             done
             ;;
         installer)
+            run_step "test_install_power_cut" python3 tests/test_install_power_cut.py
             run_step "test_usb_replug_bundle" bash scripts/test_usb_replug_bundle.sh
             run_step "test_usb_replug_recovery" bash scripts/test_usb_replug_recovery.sh
-            if [ -f "$ROOT/build/release/install/mod/custom.sh" ]; then
+            run_step "test_rescue_package" bash scripts/test_rescue_package.sh
+            if [ -f "$ROOT/build/release/install/mod/custom.sh" ] || [ "${CARPLAY_REQUIRE_FIRMWARE_TESTS:-0}" = 1 ]; then
                 run_step "test_install_wireless_full" bash scripts/test_install_wireless_full.sh
             else
                 skip_step "test_install_wireless_full" "run scripts/prepare_install.sh first"
             fi
+            run_step "test_rescue_power_cut" bash scripts/test_rescue_power_cut.sh
             ;;
     esac
 done
 
 echo "============================================================"
-printf 'Summary: %d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
+printf 'Summary: %d passed, %d failed, %d skipped, %d nested skips\n' "$PASS" "$FAIL" "$SKIP" "$NESTED_SKIP"
 if [ "$FAIL" -ne 0 ]; then
     echo "Failed steps:"
     for name in "${FAILED_NAMES[@]}"; do

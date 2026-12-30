@@ -27,7 +27,8 @@ The private dispatcher seam is fingerprinted: VA/prologue data lives in
 `MHI2Q AirPlay 210.81`, `MHI2Q CN K1004` and `MHI2Q CN P1404`.
 Unknown images leave type 103 disabled.
 The K1004 profile was checked against stock MU1003 libairplay.so (SHA-256
-`ea2c64202f41fe8ad1fbd3cdf9b3ce2b7a2889a333d5e9b49b1b3aaf83be3950`):
+`ea2c64202f41fe8ad1fbd3cdf9b3ce2b7a2889a333d5e9b49b1b3aaf83be3950`, also reported
+byte-identical on CN P1301 MU1301 in #99):
 EnsureCreated `0x2e94c`, plist response `0x2efe0`, HTTP dispatcher `0x30280`,
 server global `0xb948c`. The HTTP callback slot (`0x64`), request fields
 (`0x201c/0x2020/0x209c/0x20a8`), session clock/family (`0x13d0/0x55`),
@@ -90,6 +91,17 @@ The phone's type-103 descriptor (captured mode-0600 plist):
   shk = <32 bytes>; supportsDynamicStreamID = true;
   soundCheckMediaKind = { "1": -16 } }
 ```
+
+With `carplay_verbose` enabled before connection, search `/tmp/carplay_hook.log` for
+`audio SETUP seq=`. Each audio descriptor (types 100–103 as seen by the hook)
+gets one line. Match `seq` to the SETUP request and check the decoder's `kind`
+for the actual channel layout. The requested `audioFormatIndex` can differ from
+the decoded format and is logged as `-1` when unavailable.
+
+`audioMode` and `clientID` come from the stream descriptor. An absent mode
+is logged as `<absent>` so it can be distinguished from an explicit `default`.
+`nowPlayingBundleID` is the latest iAP2 player at SETUP time and can still
+refer to the previous app. It never substitutes for a missing `clientID`.
 
 **Validation before replacing a live receiver** (`spa103_validate_setup_stream`, `hook/audio/audio_hook.c:918-986`): index ∈ {23, 64, 65, 66}; exact 32-byte `shk`; `packetFormatAPAP=true`; `spf=1024`; `isMedia`, when supplied, must be true; `audioType=media` is mandatory; `audioMode` is advisory: absent/unconvertible falls back to default, the three iOS modes (`default`, `spokenAudio`, `moviePlayback` from `APSenderSessionUtilityGetAudioModeForEndpointStream`) are accepted quietly, and other strings are accepted with a warning; legacy `audioFormat` = `0x800000` for 23 and 0 for APAC; `ct` (compression type) if present = 4 for AAC, 0 for APAC. A rejected SETUP never stops a working receiver. CFLite booleans are safe to read as int64: target `CFGetInt64@0x57af0` compares against the exported true/false singletons first. **[code]**
 

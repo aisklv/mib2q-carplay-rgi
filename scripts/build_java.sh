@@ -6,7 +6,7 @@
 #
 # Input:  java_patch/ (+ java_patch_cn/*.patch for the CN variant)
 # Output: build/carplay_hook.jar     US/EU (MU1316 P5087, MU1329 P5092: identical stock classes)
-#         build/carplay_hook_cn.jar  CN    (MU1003 K1004, MU1404 P1404)
+#         build/carplay_hook_cn.jar  CN    (MU1003 K1004, MU1301 P1301, MU1404 P1404)
 #
 # The jar replaces whole stock classes, and six of them differ on CN (other superclass,
 # constructors, DSI resource API).  The CN variant is java_patch/ with the CN stock delta
@@ -45,7 +45,8 @@ mkdir -p "$WORK/transport-tools"
     "$PROJECT_DIR/tools/java/TouchpadWidgetPatch.java" \
     "$PROJECT_DIR/tools/java/AudioLatencyPatch.java" \
     "$PROJECT_DIR/tools/java/ThreeDModePatch.java" \
-    "$PROJECT_DIR/tools/java/PresetPatch.java"
+    "$PROJECT_DIR/tools/java/PresetPatch.java" \
+    "$PROJECT_DIR/tools/java/SDSCombiPatch.java"
 
 # build_variant <name> <stock jar> <output jar> [patch dir]
 build_variant() {
@@ -95,6 +96,7 @@ printf '%s\n' "$GEN_APP" >> "$SOURCES_LIST"
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" AudioLatencyPatch "$STOCK_JAR" "$OUTPUT_DIR"
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" ThreeDModePatch "$STOCK_JAR" "$OUTPUT_DIR"
 "$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" PresetPatch "$STOCK_JAR" "$OUTPUT_DIR"
+"$JAVA_HOME/bin/java" -cp "$WORK/transport-tools:$ASM_CP" SDSCombiPatch "$STOCK_JAR" "$OUTPUT_DIR"
 # Compact generated metrics/Unicode tables live inside the hook JAR. Ordinary
 # builds never read firmware fonts or invoke the offline generator.
 cp -R "$PROJECT_DIR/java_resources/." "$OUTPUT_DIR/"
@@ -131,7 +133,8 @@ receipt = {
         "git", "-C", root, "status", "--porcelain", "--", "java_patch", "java_patch_cn", "java_resources",
         "scripts/build_java.sh", "tools/java/TransportDevicePatch.java",
         "tools/java/TouchpadWidgetPatch.java", "tools/java/AudioLatencyPatch.java",
-        "tools/java/ThreeDModePatch.java", "tools/java/PresetPatch.java"])),
+        "tools/java/ThreeDModePatch.java", "tools/java/PresetPatch.java",
+        "tools/java/SDSCombiPatch.java"])),
     "transport_ui": {
         "stock_jar_sha256": digest(stock.read_bytes()), "classes": transport_classes,
         "sources": {name: digest((pathlib.Path(root) / name).read_bytes()) for name in (

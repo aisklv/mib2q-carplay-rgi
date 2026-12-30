@@ -45,7 +45,7 @@ pub fn bind_receiver_identity(reply: &[u8], id: &str) -> Result<Vec<u8>, String>
     Ok(start.encode())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub name: String,
     pub manufacturer: String,
@@ -66,6 +66,8 @@ pub struct Config {
     pub language: String,
     pub supported_languages: Vec<String>,
     pub vehicle_display_name: String,
+    pub destination_sharing: bool,
+    pub maps_display_name: String,
 }
 
 fn allow_eu_24g_channels(get: &impl Fn(&str) -> Option<String>) -> bool {
@@ -134,7 +136,17 @@ impl Config {
         let vehicle_display_name = get("CP_VEHICLE_DISPLAY_NAME")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| identity.manufacturer.clone());
+            .unwrap_or_else(|| identity.name.clone());
+        let destination_sharing = !get("IAP2_DESTINATION_SHARING").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "no" | "false" | "off"
+            )
+        });
+        let maps_display_name = get("IAP2_MAPS_DISPLAY_NAME")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vehicle_display_name.clone());
         let config = Self {
             name: identity.name,
             manufacturer: identity.manufacturer,
@@ -163,6 +175,8 @@ impl Config {
             language,
             supported_languages,
             vehicle_display_name,
+            destination_sharing,
+            maps_display_name,
         };
         if config.airplay_port != expected_port {
             return Err(format!(
@@ -230,6 +244,14 @@ fn is_location_message(id: u16) -> bool {
     matches!(id, START_LOCATION_INFORMATION | LOCATION_INFORMATION | STOP_LOCATION_INFORMATION)
 }
 
+fn is_route_guidance_message(id: u16) -> bool {
+    matches!(id, 0x5200 | 0x5201 | 0x5202 | 0x5203 | 0x5204)
+}
+
+fn is_destination_message(id: u16) -> bool {
+    matches!(id, 0x10DA | 0x10DB | 0x10DC | 0x10DD)
+}
+
 /// The iAP2 link one control session runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Link {
@@ -244,6 +266,15 @@ impl Link {
     /// the tunnel carries the receiver's GGA/RMC and PASCD; the bridge drops
     /// RFCOMM semantic traffic once the tunnel is up.
     pub fn offers_location(self) -> bool {
+        self == Link::Tunnel
+    }
+
+    /// Route Guidance (0x001E, 0x5200..0x5204) and Destination Sharing
+    /// (0x10DA..0x10DD, MapsDisplayName) are CarPlay-session features that run
+    /// exclusively over the Wi-Fi iAPChannel tunnel; keeping them off BT RFCOMM
+    /// avoids duplicate component advertisement and subscriptions across the
+    /// RFCOMM->tunnel overlap window (suspected cause of cold-connect RGI silence).
+    pub fn offers_carplay_navigation(self) -> bool {
         self == Link::Tunnel
     }
 }
@@ -264,9 +295,21 @@ pub struct ControlMachine<A: AuthProvider> {
     phase: Phase,
     identification_complete: bool,
     authentication_complete: bool,
+    handshake_seen: bool,
+    resumed_authenticated: bool,
+    rehandshake_reset: bool,
     pending_peer_name: Option<String>,
     wireless_available: bool,
     wireless_refused: bool,
+    /// True once this link has offered wireless CarPlay (0x4300 available=true). A later
+    /// available=false keeps it: the phone may send that first when its Wi-Fi goes off.
+    wireless_offered: bool,
+    /// True while 0x4E0D last reported wireless CarPlay unavailable.
+    wireless_unavailable_seen: bool,
+    /// Restore is armed: the link offered wireless CarPlay (or reported 0x4300
+    /// available=false while 0x4E0D was already unavailable) and lost Wi-Fi.
+    wireless_lost: bool,
+    wireless_restored: bool,
     metadata: std::collections::VecDeque<Vec<u8>>,
     semantic: std::collections::VecDeque<Vec<u8>>,
     identification_published: bool,
@@ -281,9 +324,16 @@ impl<A: AuthProvider> ControlMachine<A> {
             phase: Phase::AwaitIdentification,
             identification_complete: false,
             authentication_complete: false,
+            handshake_seen: false,
+            resumed_authenticated: false,
+            rehandshake_reset: false,
             pending_peer_name: None,
             wireless_available: false,
             wireless_refused: false,
+            wireless_offered: false,
+            wireless_unavailable_seen: false,
+            wireless_lost: false,
+            wireless_restored: false,
             metadata: std::collections::VecDeque::new(),
             semantic: std::collections::VecDeque::new(),
             identification_published: false,
@@ -304,10 +354,30 @@ impl<A: AuthProvider> ControlMachine<A> {
     pub fn take_wireless_refused(&mut self) -> bool {
         std::mem::take(&mut self.wireless_refused)
     }
-    pub fn take_metadata(&mut self) -> Option<Vec<u8>> {
-        self.metadata.pop_front()
+    /// Returns true once after the phone reported wireless CarPlay available again
+    /// (0x4E0D) on a link where it had been lost.
+    pub fn take_wireless_restored(&mut self) -> bool {
+        std::mem::take(&mut self.wireless_restored)
     }
-    pub fn take_semantic(&mut self) -> Option<Vec<u8>> { self.semantic.pop_front() }
+    /// Returns true once after a speculatively resumed Wi-Fi tunnel rolled back
+    /// into a real Identify/Auth handshake because the phone sent 0x1D00/0xAA00/0xAA02.
+    pub fn take_rehandshake_reset(&mut self) -> bool {
+        std::mem::take(&mut self.rehandshake_reset)
+    }
+    pub fn take_metadata(&mut self) -> Option<Vec<u8>> {
+        if self.phase == Phase::Authenticated {
+            self.metadata.pop_front()
+        } else {
+            None
+        }
+    }
+    pub fn take_semantic(&mut self) -> Option<Vec<u8>> {
+        if self.phase == Phase::Authenticated {
+            self.semantic.pop_front()
+        } else {
+            None
+        }
+    }
     pub fn take_identification(&mut self) -> Option<Vec<u8>> {
         if self.phase!=Phase::Authenticated || self.identification_published { return None; }
         self.identification_published=true; Some(self.identification_frame())
@@ -416,6 +486,39 @@ impl<A: AuthProvider> ControlMachine<A> {
         };
     }
 
+    fn can_resume_authenticated_tunnel(&self, id: u16, frame: &[u8]) -> bool {
+        if self.link != Link::Tunnel
+            || self.phase != Phase::AwaitIdentification
+            || self.handshake_seen
+        {
+            return false;
+        }
+        match id {
+            0x5001 => frame.len() <= 4096,
+            0x5201 | 0x5202 | 0x5204 | 0xa100 | 0xa102
+            | START_LOCATION_INFORMATION | STOP_LOCATION_INFORMATION
+            | 0x4155 | 0x4158 | 0x4171 | 0xae01 | 0xad04 => frame.len() <= 8187,
+            0x10db => self.config.destination_sharing && frame.len() <= 8187,
+            0xad01 => frame.len() <= 8187 || split_applinks_update(frame, 8187).is_some(),
+            _ => false,
+        }
+    }
+
+    fn reset_resumed_handshake(&mut self, id: u16) {
+        crate::wlog!(
+            "[iap2] phone initiated fresh handshake rx=0x{id:04X} on resumed tunnel; resetting to real Identify/Auth"
+        );
+        self.resumed_authenticated = false;
+        self.handshake_seen = true;
+        self.identification_complete = false;
+        self.authentication_complete = false;
+        self.identification_published = false;
+        self.semantic.clear();
+        self.metadata.clear();
+        self.rehandshake_reset = true;
+        self.update_phase();
+    }
+
     pub fn handle(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let id = message_id(frame)?;
         if id != 0x5001 {
@@ -429,6 +532,24 @@ impl<A: AuthProvider> ControlMachine<A> {
         if self.phase == Phase::Failed {
             return Err("iAP2 control session failed; a new link generation is required".into());
         }
+        if self.resumed_authenticated && matches!(id, 0x1D00 | 0xAA00 | 0xAA02) {
+            self.reset_resumed_handshake(id);
+        } else if self.can_resume_authenticated_tunnel(id, frame) {
+            // Wi-Fi iAPChannel rides inside an already pair-verified, encrypted
+            // AirPlay session. When the local relay reconnects mid-session (e.g.
+            // after link-layer reset or daemon restart), iOS resumes sending
+            // post-auth control frames without re-running 0x1D00/0xAA00.
+            crate::wlog!(
+                "[iap2] resuming already-authenticated tunnel on rx=0x{id:04X} (skipping Identify/Auth)"
+            );
+            self.identification_complete = true;
+            self.authentication_complete = true;
+            self.resumed_authenticated = true;
+            self.update_phase();
+        }
+        if matches!(id, 0x1D00 | 0x1D02 | 0x1D03 | 0xAA00 | 0xAA02 | 0xAA04 | 0xAA05) {
+            self.handshake_seen = true;
+        }
         match (self.phase, id) {
             // Not in this link's Identification: never let the receiver answer
             // it with LocationInformation the phone was not offered here.
@@ -438,9 +559,21 @@ impl<A: AuthProvider> ControlMachine<A> {
                 crate::wlog!("[iap2] ignoring location 0x{id:04X}: not offered on link={}", self.link);
                 Ok(None)
             }
+            (_, 0x5201 | 0x5202 | 0x5204) if !self.link.offers_carplay_navigation() => {
+                crate::wlog!("[iap2] ignoring route guidance 0x{id:04X}: not offered on link={}", self.link);
+                Ok(None)
+            }
+            (_, 0x10db) if !self.config.destination_sharing || !self.link.offers_carplay_navigation() => {
+                crate::wlog!(
+                    "[iap2] ignoring 0x10DB: destination sharing unavailable on link={} enabled={}",
+                    self.link,
+                    self.config.destination_sharing
+                );
+                Ok(None)
+            }
             (
                 Phase::Authenticated,
-                0x5201 | 0x5202 | 0x5204 | 0xa100 | 0xa102 | START_LOCATION_INFORMATION
+                0x10db | 0x5201 | 0x5202 | 0x5204 | 0xa100 | 0xa102 | START_LOCATION_INFORMATION
                 | STOP_LOCATION_INFORMATION | 0x4155 | 0x4158 | 0x4171 | 0xae01
                 | 0xad01 | 0xad04,
             ) => {
@@ -503,6 +636,9 @@ impl<A: AuthProvider> ControlMachine<A> {
             }
             (_, 0x1D03) => {
                 self.phase = Phase::Failed;
+                self.resumed_authenticated = false;
+                self.semantic.clear();
+                self.metadata.clear();
                 // Retain the field IDs from the phone's reject message. These
                 // are capability diagnostics, not accessory or phone identity.
                 let mut fields = Vec::new();
@@ -534,6 +670,9 @@ impl<A: AuthProvider> ControlMachine<A> {
             }
             (_, 0xAA04) => {
                 self.phase = Phase::Failed;
+                self.resumed_authenticated = false;
+                self.semantic.clear();
+                self.metadata.clear();
                 Err("MFi authentication rejected by phone".into())
             }
             (Phase::Authenticated, 0x5702) => {
@@ -560,9 +699,17 @@ impl<A: AuthProvider> ControlMachine<A> {
                 );
                 if !self.wireless_available {
                     self.wireless_refused = true;
+                    /* Arm a one-shot restore only if the phone already reported Wi-Fi
+                     * unavailable via 0x4E0D (BT redial while Wi-Fi was off). A link that
+                     * never offered and refused while Wi-Fi was up/unknown stays refused
+                     * across flaps. */
+                    self.wireless_lost = self.wireless_unavailable_seen;
                     return Ok(None);
                 }
                 self.wireless_refused = false;
+                self.wireless_offered = true;
+                self.wireless_unavailable_seen = false;
+                self.wireless_lost = false;
                 Ok(Some(self.start_session()))
             }
             (Phase::Authenticated, 0x4E0D) => {
@@ -574,6 +721,22 @@ impl<A: AuthProvider> ControlMachine<A> {
                     "[iap2] 0x4E0D WirelessCarPlayUpdate status={status:?} available={}",
                     self.wireless_available
                 );
+                if !self.wireless_available {
+                    self.wireless_unavailable_seen = true;
+                    if self.wireless_offered {
+                        self.wireless_lost = true;
+                    }
+                    return Ok(None);
+                }
+                self.wireless_unavailable_seen = false;
+                /* Wi-Fi is back on a link that never dropped. The phone may not send
+                 * another 0x4300, and it cannot join the AP without a new 0x4301, so
+                 * offer the session again. Links that never offered 0x4300 (e.g. stale
+                 * bonds, or a refusal as the first answer) stay idle. */
+                if std::mem::take(&mut self.wireless_lost) {
+                    self.wireless_restored = true;
+                    return Ok(Some(self.start_session()));
+                }
                 Ok(None)
             }
             (_, 0x5702 | 0x4300) => {
@@ -618,9 +781,13 @@ impl<A: AuthProvider> ControlMachine<A> {
         let length=frame.len() as u16;frame[2..4].copy_from_slice(&length.to_be_bytes());frame
     }
     fn identification(&self) -> IdentificationInformation {
+        let offer_nav = self.link.offers_carplay_navigation();
+        let offer_dest = self.config.destination_sharing && offer_nav;
         let ids = |values: &[u16]| {
             values.iter()
                 .filter(|&&id| self.link.offers_location() || !is_location_message(id))
+                .filter(|&&id| offer_nav || !is_route_guidance_message(id))
+                .filter(|&&id| offer_dest || !is_destination_message(id))
                 .flat_map(|id| id.to_be_bytes())
                 .collect()
         };
@@ -637,11 +804,13 @@ impl<A: AuthProvider> ControlMachine<A> {
                 0xAA01, 0xAA03, 0x5703, 0x4301, 0x5000, 0x5002, 0x5200, 0x5203, 0xa101,
                 LOCATION_INFORMATION, 0x4154, 0x4156, 0x4157, 0x4159, 0x415B, 0x415C, 0x415D,
                 0x415F, 0x4160, 0x4170, 0xAE00, 0xAE02, 0xAD00, 0xAD02, 0xAD03,
+                0x10DA, 0x10DC, 0x10DD,
             ]),
             messages_received_from_accessory: ids(&[
                 0xAA00, 0xAA02, 0xAA04, 0xAA05, 0x5702, 0x4300, 0x4E09, 0x4E0D, 0x5001, 0x5201,
                 0x5202, 0x5204, 0xa100, 0xa102, START_LOCATION_INFORMATION,
                 STOP_LOCATION_INFORMATION, 0x4155, 0x4158, 0x4171, 0xAE01, 0xAD01, 0xAD04,
+                0x10DB,
             ]),
             power_providing_capability: PowerProvidingCapability::None,
             maximum_current_drawn_from_device: 0,
@@ -660,7 +829,8 @@ impl<A: AuthProvider> ControlMachine<A> {
             }],
             vehicle_information_component: Some(VehicleInformationComponent {
                 id:0x0f20,name:"Vehicle".into(),engine_type:self.config.vehicle_engine,
-                display_name:Some(self.config.vehicle_display_name.clone()),maps_display_name:None,
+                display_name:Some(self.config.vehicle_display_name.clone()),
+                maps_display_name:offer_dest.then(|| self.config.maps_display_name.clone()),
             }),
             vehicle_status_component: Some(VehicleStatusComponent {
                 id:0x0f21,name:"VehicleStatus".into(),range:true,outside_temperature:true,range_warning:true,
@@ -675,13 +845,17 @@ impl<A: AuthProvider> ControlMachine<A> {
                 supports_iap2_connection: true,
                 supports_car_play: true,
             }),
-            route_guidance_display_component: vec![RouteGuidanceDisplayComponent {
-                id:16,name:"RouteGuidanceDisplayComponent".into(),
-                max_current_road_name_length:Some(256),max_destination_name_length:Some(256),
-                max_after_maneuver_road_name_length:Some(256),max_maneuver_description_length:Some(256),
-                max_guidance_maneuver_storage_capacity:Some(6),max_lane_guidance_description_length:Some(256),
-                max_lane_guidance_storage_capacity:Some(6),
-            }],
+            route_guidance_display_component: if offer_nav {
+                vec![RouteGuidanceDisplayComponent {
+                    id:16,name:"RouteGuidanceDisplayComponent".into(),
+                    max_current_road_name_length:Some(256),max_destination_name_length:Some(256),
+                    max_after_maneuver_road_name_length:Some(256),max_maneuver_description_length:Some(256),
+                    max_guidance_maneuver_storage_capacity:Some(6),max_lane_guidance_description_length:Some(256),
+                    max_lane_guidance_storage_capacity:Some(6),
+                }]
+            } else {
+                vec![]
+            },
         }
     }
 }
@@ -896,7 +1070,7 @@ mod tests {
                 0xAA, 1, 0xAA, 3, 0x57, 3, 0x43, 1, 0x50, 0, 0x50, 2, 0x52, 0, 0x52, 3, 0xa1, 1,
                 0xff, 0xfb, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x41, 0x59, 0x41, 0x5b, 0x41,
                 0x5c, 0x41, 0x5d, 0x41, 0x5f, 0x41, 0x60, 0x41, 0x70, 0xae, 0x00, 0xae, 0x02,
-                0xad, 0x00, 0xad, 0x02, 0xad, 0x03,
+                0xad, 0x00, 0xad, 0x02, 0xad, 0x03, 0x10, 0xda, 0x10, 0xdc, 0x10, 0xdd,
             ]
         );
         assert_eq!(
@@ -904,7 +1078,7 @@ mod tests {
             vec![
                 0xAA, 0, 0xAA, 2, 0xAA, 4, 0xAA, 5, 0x57, 2, 0x43, 0, 0x4E, 0x09, 0x4E, 0x0D, 0x50,
                 1, 0x52, 1, 0x52, 2, 0x52, 4, 0xa1, 0, 0xa1, 2, 0xff, 0xfa, 0xff, 0xfc, 0x41,
-                0x55, 0x41, 0x58, 0x41, 0x71, 0xae, 0x01, 0xad, 0x01, 0xad, 0x04,
+                0x55, 0x41, 0x58, 0x41, 0x71, 0xae, 0x01, 0xad, 0x01, 0xad, 0x04, 0x10, 0xdb,
             ]
         );
         assert!(identity.usb_host_transport_component.is_empty());
@@ -973,6 +1147,8 @@ mod tests {
             language: "en".into(),
             supported_languages: vec!["en".into()],
             vehicle_display_name: "Audi".into(),
+            destination_sharing: true,
+            maps_display_name: "Audi".into(),
         }
     }
 
@@ -1207,17 +1383,58 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_identification_omits_location() {
+    fn bluetooth_identification_omits_location_route_guidance_and_destination() {
         let reply = ControlMachine::new(config(), TestAuth)
             .handle(&StartIdentification {}.encode()).unwrap().unwrap();
         let identity = IdentificationInformation::decode(&reply).unwrap();
         assert!(identity.location_information_component.is_none());
+        assert!(identity.route_guidance_display_component.is_empty());
+        assert!(
+            identity
+                .vehicle_information_component
+                .as_ref()
+                .unwrap()
+                .maps_display_name
+                .is_none()
+        );
         for list in [
             &identity.messages_sent_by_accessory,
             &identity.messages_received_from_accessory,
         ] {
-            assert!(list.chunks_exact(2)
-                .all(|id| !is_location_message(u16::from_be_bytes([id[0], id[1]]))));
+            assert!(list.chunks_exact(2).all(|bytes| {
+                let id = u16::from_be_bytes([bytes[0], bytes[1]]);
+                !is_location_message(id)
+                    && !is_route_guidance_message(id)
+                    && !is_destination_message(id)
+            }));
+        }
+    }
+
+    #[test]
+    fn route_guidance_and_destination_reach_receiver_only_on_the_tunnel() {
+        let frames: [[u8; 6]; 4] = [
+            [0x40, 0x40, 0, 6, 0x52, 0x01],
+            [0x40, 0x40, 0, 6, 0x52, 0x02],
+            [0x40, 0x40, 0, 6, 0x52, 0x04],
+            [0x40, 0x40, 0, 6, 0x10, 0xdb],
+        ];
+        for (mut machine, served) in [
+            (ControlMachine::new(config(), TestAuth), false),
+            (ControlMachine::new_for_tunnel(config(), TestAuth), true),
+        ] {
+            machine.handle(&IdentificationAccepted {}.encode()).unwrap();
+            machine.handle(&AuthenticationSucceeded {}.encode()).unwrap();
+            assert_eq!(machine.phase(), Phase::Authenticated);
+            for frame in &frames {
+                assert_eq!(machine.handle(frame).unwrap(), None);
+            }
+            let queued: Vec<_> = std::iter::from_fn(|| machine.take_semantic()).collect();
+            let expected: Vec<Vec<u8>> = if served {
+                frames.iter().map(|f| f.to_vec()).collect()
+            } else {
+                vec![]
+            };
+            assert_eq!(queued, expected, "link={}", machine.link);
         }
     }
 
@@ -1246,25 +1463,55 @@ mod tests {
         let reply = ControlMachine::new_for_tunnel(config(), TestAuth)
             .handle(&StartIdentification {}.encode()).unwrap().unwrap();
         let hex: String = reply.iter().map(|b| format!("{b:02x}")).collect();
-        // Full reply for config(), including AppLinks IDs and the VehicleSpeedData splice.
+        // Full reply for config(), including AppLinks, Destination Sharing IDs,
+        // MapsDisplayName (sub-TLV 8), and the VehicleSpeedData splice.
         assert_eq!(hex, concat!(
-            "404001e61d01000e000041756469205465737400000a00014d48493251000009",
+            "404001db1d01000e000041756469205465737400000a00014d48493251000009",
             "0002417564690000090003746573740000090004746573740000090005746573",
-            "740000360006aa01aa03570343015000500252005203a101fffb415441564157",
-            "4159415b415c415d415f41604170ae00ae02ad00ad02ad0300300007aa00aa02",
-            "aa04aa05570243004e094e0d5001520152025204a100a102fffafffc41554158",
-            "4171ae01ad01ad0400050008000006000900000007000c656e000007000d656e",
-            "0000380011000600000000000e0001426c7565746f6f74680000040002000a00",
-            "03010203040506000e0004426c7565746f6f7468000004000500240014000600",
-            "000f20000c000156656869636c65000005000200000900064175646900002800",
-            "15000600000f210012000156656869636c655374617475730000040003000400",
-            "040004000600230016000600000f22000d00014c6f636174696f6e0000040011",
-            "000400120004001400280018000600000001000c0001546573742d4150000004",
-            "000200060003000100040004000400050056001e00060000001000220001526f",
-            "75746547756964616e6365446973706c6179436f6d706f6e656e740000060002",
-            "0100000600030100000600040100000600050100000600060006000600070100",
-            "000600080006",
+            "7400003c0006aa01aa03570343015000500252005203a101fffb415441564157",
+            "4159415b415c415d415f41604170ae00ae02ad00ad02ad0310da10dc10dd0032",
+            "0007aa00aa02aa04aa05570243004e094e0d5001520152025204a100a102fffa",
+            "fffc415541584171ae01ad01ad0410db00050008000006000900000007000c65",
+            "6e000007000d656e0000260011000600000000000e0001426c7565746f6f7468",
+            "0000040002000a0003010203040506002d0014000600000f20000c0001566568",
+            "69636c6500000500020000090006417564690000090008417564690000280015",
+            "000600000f210012000156656869636c65537461747573000004000300040004",
+            "0004000600230016000600000f22000d00014c6f636174696f6e000004001100",
+            "04001200040014001e0018000600000001000c0001546573742d415000000400",
+            "02000400040056001e00060000001000220001526f75746547756964616e6365",
+            "446973706c6179436f6d706f6e656e7400000600020100000600030100000600",
+            "040100000600050100000600060006000600070100000600080006",
         ));
+    }
+
+    #[test]
+    fn identification_omits_theme_assets_and_duplicate_transport_subparams() {
+        for mut machine in [
+            ControlMachine::new(config(), TestAuth),
+            ControlMachine::new_for_tunnel(config(), TestAuth),
+        ] {
+            let reply = machine
+                .handle(&StartIdentification {}.encode())
+                .unwrap()
+                .unwrap();
+            let top = iap2_csm::split_params(&reply[6..]);
+            let bt = top
+                .iter()
+                .find(|(id, _)| *id == 17)
+                .map(|(_, body)| iap2_csm::split_params(body))
+                .expect("BluetoothTransportComponent");
+            let bt_ids: Vec<u16> = bt.iter().map(|(id, _)| *id).collect();
+            assert_eq!(bt_ids, vec![0, 1, 2, 3]);
+
+            let wcp = top
+                .iter()
+                .find(|(id, _)| *id == 24)
+                .map(|(_, body)| iap2_csm::split_params(body))
+                .expect("WirelessCarPlayTransportComponent");
+            let wcp_ids: Vec<u16> = wcp.iter().map(|(id, _)| *id).collect();
+            // Sub-param 5 (void) on tag 24 is iOS 27 SupportsThemeAssets (CarPlay Ultra).
+            assert_eq!(wcp_ids, vec![0, 1, 2, 4]);
+        }
     }
 
     #[test]
@@ -1365,6 +1612,50 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn wireless_status_offers_a_session_only_after_it_was_lost() {
+        let status = |available| {
+            WirelessCarPlayUpdate {
+                status: if available {
+                    WirelessCarPlayStatus::Available
+                } else {
+                    WirelessCarPlayStatus::Unavailable
+                },
+            }
+            .encode()
+        };
+        let offer = CarPlayAvailability {
+            wired_attributes: None,
+            wireless_attributes: Some(CarPlayAvailabilityWirelessAttributes {
+                available: Some(true),
+                bluetooth_transport_identifier: None,
+            }),
+        }
+        .encode();
+        let mut machine = ControlMachine::new(config(), TestAuth);
+        machine.handle(&IdentificationAccepted {}.encode()).unwrap();
+        machine.handle(&AuthenticationSucceeded {}.encode()).unwrap();
+
+        // Ordinary connection: the status alone starts nothing, 0x4300 does.
+        assert!(machine.handle(&status(true)).unwrap().is_none());
+        assert!(machine.handle(&offer).unwrap().is_some());
+        assert!(machine.handle(&status(true)).unwrap().is_none());
+
+        // Wi-Fi off, then on: exactly one new offer, whatever is repeated.
+        assert!(machine.handle(&status(false)).unwrap().is_none());
+        assert!(machine.handle(&status(false)).unwrap().is_none());
+        assert!(!machine.wireless_available());
+        let start = machine.handle(&status(true)).unwrap().unwrap();
+        assert_eq!(message_id(&start).unwrap(), 0x4301);
+        assert!(machine.wireless_available());
+        assert!(machine.handle(&status(true)).unwrap().is_none());
+
+        // A phone that does send 0x4300 first is answered once.
+        assert!(machine.handle(&status(false)).unwrap().is_none());
+        assert!(machine.handle(&offer).unwrap().is_some());
+        assert!(machine.handle(&status(true)).unwrap().is_none());
     }
 
     #[test]
@@ -1488,11 +1779,12 @@ mod tests {
         assert!(base(&[("CP_CHANNEL", "14"), ("CP_ALLOW_EU_CHANNELS", "1")]).is_err());
         assert!(base(&[("CP_CHANNEL", "36"), ("CP_ALLOW_EU_CHANNELS", "1")]).is_err());
 
-        // Configurable language and vehicle display name (fallback to manufacturer from factory JSON).
+        // Configurable language and vehicle display name (fallback to displayName, never manufacturer).
         let cfg_default = base(&[]).unwrap();
         assert_eq!(cfg_default.language, "en");
         assert_eq!(cfg_default.supported_languages, vec!["en"]);
-        assert_eq!(cfg_default.vehicle_display_name, "Test Manufacturer");
+        assert_eq!(cfg_default.manufacturer, "Test Manufacturer");
+        assert_eq!(cfg_default.vehicle_display_name, "QEMU MMI");
 
         let cfg_custom = base(&[
             ("CP_LANGUAGE", "de"),
@@ -1508,9 +1800,59 @@ mod tests {
         assert_eq!(identity.current_language, "de");
         assert_eq!(identity.supported_language, vec!["de", "en"]);
         assert_eq!(
-            identity.vehicle_information_component.unwrap().display_name.as_deref(),
+            identity.vehicle_information_component.as_ref().unwrap().display_name.as_deref(),
             Some("Porsche")
         );
+        assert_eq!(
+            identity.vehicle_information_component.unwrap().maps_display_name.as_deref(),
+            Some("Porsche")
+        );
+
+        let cfg_maps = base(&[
+            ("CP_VEHICLE_DISPLAY_NAME", "Audi"),
+            ("IAP2_MAPS_DISPLAY_NAME", "Audi MMI"),
+        ])
+        .unwrap();
+        assert!(cfg_maps.destination_sharing);
+        let id_maps = IdentificationInformation::decode(
+            &ControlMachine::new_for_tunnel(cfg_maps, TestAuth).identification().encode(),
+        )
+        .unwrap();
+        let vic = id_maps.vehicle_information_component.unwrap();
+        assert_eq!(vic.display_name.as_deref(), Some("Audi"));
+        assert_eq!(vic.maps_display_name.as_deref(), Some("Audi MMI"));
+
+        let cfg_off = base(&[("IAP2_DESTINATION_SHARING", "0")]).unwrap();
+        assert!(!cfg_off.destination_sharing);
+        let mut machine_off = ControlMachine::new_for_tunnel(cfg_off, TestAuth);
+        let id_off = IdentificationInformation::decode(
+            &machine_off.handle(&StartIdentification {}.encode()).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(id_off.vehicle_information_component.unwrap().maps_display_name.is_none());
+        let sent_off: Vec<u16> = id_off
+            .messages_sent_by_accessory
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        let recv_off: Vec<u16> = id_off
+            .messages_received_from_accessory
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert!(!sent_off.contains(&0x10DA) && !sent_off.contains(&0x10DC) && !sent_off.contains(&0x10DD));
+        assert!(!recv_off.contains(&0x10DB));
+        machine_off.handle(&IdentificationAccepted {}.encode()).unwrap();
+        authenticate(&mut machine_off);
+        let dest_frame = [0x40, 0x40, 0, 6, 0x10, 0xdb];
+        assert!(machine_off.handle(&dest_frame).unwrap().is_none());
+        assert!(machine_off.take_semantic().is_none());
+
+        let mut machine_on = ControlMachine::new_for_tunnel(config(), TestAuth);
+        machine_on.handle(&IdentificationAccepted {}.encode()).unwrap();
+        authenticate(&mut machine_on);
+        assert!(machine_on.handle(&dest_frame).unwrap().is_none());
+        assert_eq!(machine_on.take_semantic().as_deref(), Some(&dest_frame[..]));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -1625,5 +1967,119 @@ mod tests {
             off += tlen;
         }
         assert_eq!(synth_total, Some(150));
+    }
+
+    #[test]
+    fn tunnel_resumes_authenticated_on_post_auth_rgi_and_publishes_identification() {
+        let mut machine = ControlMachine::new_for_tunnel(config(), TestAuth);
+        assert_eq!(machine.phase(), Phase::AwaitIdentification);
+
+        // Pre-auth device name update must NOT trigger promotion by itself.
+        let mut name_frame = vec![0x40, 0x40, 0, 14, 0x4E, 0x09, 0, 8, 0, 0];
+        name_frame.extend_from_slice(b"Car\0");
+        assert!(machine.handle(&name_frame).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::AwaitIdentification);
+        assert!(machine.take_peer_name().is_none());
+        assert!(machine.take_identification().is_none());
+
+        // Mid-session iOS resumes with 0x5201 RouteGuidanceUpdate without 0x1D00/0xAA00.
+        let rgd = vec![0x40, 0x40, 0, 12, 0x52, 0x01, 0, 6, 0, 0, 0, 16];
+        assert!(machine.handle(&rgd).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::Authenticated);
+        let ident = machine.take_identification().expect("resumed tunnel must publish identification");
+        assert_eq!(message_id(&ident).unwrap(), 0x1D01);
+        assert!(machine.take_identification().is_none(), "identification must publish once");
+        assert_eq!(machine.take_semantic(), Some(rgd));
+        assert_eq!(machine.take_peer_name(), Some("Car".into()));
+    }
+
+    #[test]
+    fn rfcomm_and_in_progress_tunnel_handshake_never_auto_promote() {
+        let rgd = vec![0x40, 0x40, 0, 12, 0x52, 0x01, 0, 6, 0, 0, 0, 16];
+        let np = vec![0x40, 0x40, 0, 6, 0x50, 0x01];
+        let call = vec![0x40, 0x40, 0, 6, 0x41, 0x55];
+
+        // 1) BT RFCOMM must NEVER promote without Identify + MFi Auth.
+        let mut rfcomm = ControlMachine::new(config(), TestAuth);
+        for f in [&rgd, &np, &call] {
+            assert!(rfcomm.handle(f).unwrap().is_none());
+            assert_eq!(rfcomm.phase(), Phase::AwaitIdentification);
+            assert!(rfcomm.take_identification().is_none());
+            assert!(rfcomm.take_semantic().is_none());
+            assert!(rfcomm.take_metadata().is_none());
+        }
+
+        // 2) Tunnel with an in-progress handshake (0xAA00 seen) must NOT bypass auth.
+        let mut tunnel = ControlMachine::new_for_tunnel(config(), TestAuth);
+        let cert_reply = tunnel.handle(&[0x40, 0x40, 0, 6, 0xAA, 0x00]).unwrap();
+        assert!(cert_reply.is_some());
+        assert_eq!(tunnel.phase(), Phase::AwaitIdentification);
+        assert!(tunnel.handle(&rgd).unwrap().is_none());
+        assert!(tunnel.handle(&np).unwrap().is_none());
+        assert_eq!(tunnel.phase(), Phase::AwaitIdentification);
+        assert!(tunnel.take_identification().is_none());
+        assert!(tunnel.take_semantic().is_none());
+        assert!(tunnel.take_metadata().is_none());
+
+        // 3) Disabled destination_sharing must NOT promote on 0x10DB, nor oversized frames.
+        let mut cfg_no_dest = config();
+        cfg_no_dest.destination_sharing = false;
+        let mut no_dest = ControlMachine::new_for_tunnel(cfg_no_dest, TestAuth);
+        assert!(no_dest.handle(&[0x40, 0x40, 0, 6, 0x10, 0xDB]).unwrap().is_none());
+        assert_eq!(no_dest.phase(), Phase::AwaitIdentification);
+
+        let mut oversized_np = vec![0u8; 4097];
+        oversized_np[..2].copy_from_slice(&[0x40, 0x40]);
+        oversized_np[2..4].copy_from_slice(&(4097u16).to_be_bytes());
+        oversized_np[4..6].copy_from_slice(&[0x50, 0x01]);
+        assert!(no_dest.handle(&oversized_np).unwrap().is_none());
+        assert_eq!(no_dest.phase(), Phase::AwaitIdentification);
+
+        // 4) Bootstrap 0x5702/0x4300 before auth must still error.
+        assert!(no_dest.handle(&[0x40, 0x40, 0, 6, 0x57, 0x02]).is_err());
+        assert!(no_dest.handle(&[0x40, 0x40, 0, 6, 0x43, 0x00]).is_err());
+    }
+
+    #[test]
+    fn resumed_tunnel_rolls_back_cleanly_if_phone_demands_real_handshake() {
+        let mut machine = ControlMachine::new_for_tunnel(config(), TestAuth);
+        let rgd1 = vec![0x40, 0x40, 0, 12, 0x52, 0x01, 0, 6, 0, 0, 0, 16];
+        assert!(machine.handle(&rgd1).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::Authenticated);
+        assert!(machine.take_identification().is_some());
+
+        // Phone now sends 0xAA00 (real MFi auth) before rgd1 was even drained:
+        // must clear pending semantic/metadata, drop back to AwaitIdentification,
+        // flag rehandshake_reset, and reply with certificate!
+        let cert = machine
+            .handle(&[0x40, 0x40, 0, 6, 0xAA, 0x00])
+            .unwrap()
+            .expect("0xAA00 must receive AuthenticationCertificate");
+        assert_eq!(message_id(&cert).unwrap(), 0xAA01);
+        assert_eq!(machine.phase(), Phase::AwaitIdentification);
+        assert!(machine.take_rehandshake_reset());
+        assert!(!machine.take_rehandshake_reset());
+        assert!(machine.take_semantic().is_none(), "stale pre-rehandshake semantic must be cleared");
+
+        // Stray 0x5201 during real handshake must NOT re-promote!
+        assert!(machine.handle(&rgd1).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::AwaitIdentification);
+        assert!(machine.take_semantic().is_none());
+
+        // Complete real handshake -> must re-publish identification and accept new 0x5201.
+        let ident_reply = machine
+            .handle(&[0x40, 0x40, 0, 6, 0x1D, 0x00])
+            .unwrap()
+            .expect("0x1D00 must receive IdentificationInformation");
+        assert_eq!(message_id(&ident_reply).unwrap(), 0x1D01);
+        assert!(machine.handle(&[0x40, 0x40, 0, 6, 0x1D, 0x02]).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::AwaitAuth);
+        assert!(machine.handle(&[0x40, 0x40, 0, 6, 0xAA, 0x05]).unwrap().is_none());
+        assert_eq!(machine.phase(), Phase::Authenticated);
+        assert!(machine.take_identification().is_some(), "must re-publish identification after real handshake");
+
+        let rgd2 = vec![0x40, 0x40, 0, 12, 0x52, 0x01, 0, 6, 0, 0, 0, 17];
+        assert!(machine.handle(&rgd2).unwrap().is_none());
+        assert_eq!(machine.take_semantic(), Some(rgd2));
     }
 }

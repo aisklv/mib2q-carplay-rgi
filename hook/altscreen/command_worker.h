@@ -128,6 +128,7 @@ static void *alt_command_worker_main(void *unused) {
         }
         rc = alt_send_locked_for_gen(item.gen, item.cmd, item.completion, item.ctx);
         alt_command_dispose(&item, rc, rc != 0);
+        alt_ui_flush_deferred_retry();
     }
 }
 static int alt_command_start_locked(void) {
@@ -147,12 +148,62 @@ static int alt_command_start_locked(void) {
         g_alt_cmd_created = 1;
     return rc ? kNoMemoryErr : 0;
 }
-/* gen=0 snapshots the current session before admission, never at dispatch time.
- */
-static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion, void *ctx,
-                                      unsigned key) {
-    alt_cmd_item_t retired[ALT_COMMAND_CAPACITY], replaced, item = {0};
+/* Monotonic nightMode (per-generation) and showUI (process-wide) watermarks,
+ * guarded by g_alt_cmd_lock. Rejects stale snapshots and retires stale queued
+ * showUI items whenever zone/layout/RGI intent advances (#212). */
+static uint32_t g_alt_cmd_night_gen;
+static uint64_t g_alt_cmd_night_seq;
+static uint64_t g_alt_cmd_ui_seq;
+static unsigned alt_command_evict_show_ui_locked(alt_cmd_item_t out[ALT_COMMAND_CAPACITY]) {
+    unsigned i, w = 0, evicted = 0;
+    for (i = 0; i < g_alt_commands.count; ++i) {
+        if (g_alt_commands.items[i].key == ALT_COMMAND_SHOW_UI) {
+            out[evicted++] = g_alt_commands.items[i];
+        } else {
+            if (w != i) g_alt_commands.items[w] = g_alt_commands.items[i];
+            ++w;
+        }
+    }
+    if (w < g_alt_commands.count) {
+        memset(&g_alt_commands.items[w], 0,
+               (g_alt_commands.count - w) * sizeof(g_alt_commands.items[0]));
+        g_alt_commands.count = w;
+    }
+    return evicted;
+}
+static void alt_command_ui_advance_watermark(uint64_t new_seq) {
+    alt_cmd_item_t evicted[ALT_COMMAND_CAPACITY];
     unsigned count = 0, i;
+    if (!new_seq) return;
+    pthread_mutex_lock(&g_alt_cmd_lock);
+    if (new_seq > g_alt_cmd_ui_seq) {
+        g_alt_cmd_ui_seq = new_seq;
+        count = alt_command_evict_show_ui_locked(evicted);
+    }
+    pthread_mutex_unlock(&g_alt_cmd_lock);
+    for (i = 0; i < count; ++i)
+        alt_command_dispose(&evicted[i], ALT_CMD_SUPERSEDED, 1);
+}
+static int alt_command_night_watermark(uint32_t gen, uint64_t *seq_out) {
+    int live = 0;
+    uint64_t seq = 0;
+    pthread_mutex_lock(&g_alt_cmd_lock);
+    if (!g_alt_cmd_shutdown && g_alt_commands.live && g_alt_commands.generation == gen) {
+        live = 1;
+        seq = (g_alt_cmd_night_gen == gen) ? g_alt_cmd_night_seq : 0;
+    }
+    pthread_mutex_unlock(&g_alt_cmd_lock);
+    if (seq_out)
+        *seq_out = seq;
+    return live;
+}
+/* gen=0 snapshots the current session before admission, never at dispatch time.
+ * seq=0 skips sequence gating (used by direct unsequenced callers). */
+static int alt_send_async_for_gen_key_seq(uint32_t gen, void *cmd, void *completion, void *ctx,
+                                          unsigned key, uint64_t seq) {
+    alt_cmd_item_t retired[ALT_COMMAND_CAPACITY], ui_superseded[ALT_COMMAND_CAPACITY];
+    alt_cmd_item_t replaced, item = {0};
+    unsigned count = 0, ui_sup_count = 0, i;
     int rc, has_replaced = 0;
     if (!cmd || !cf_ret || !cf_rel)
         return kUnsupportedErr;
@@ -171,18 +222,54 @@ static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion,
     rc = alt_command_start_locked();
     if (!rc) {
         count = alt_command_generation(&g_alt_commands, gen, 1, retired);
-        rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
-        rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+        if (key == ALT_COMMAND_NIGHT_MODE && seq != 0 &&
+            g_alt_commands.live && g_alt_commands.generation == gen) {
+            if (g_alt_cmd_night_gen != gen) {
+                g_alt_cmd_night_gen = gen;
+                g_alt_cmd_night_seq = 0;
+            }
+            if (seq < g_alt_cmd_night_seq) {
+                rc = ALT_CMD_SUPERSEDED;
+            } else {
+                rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
+                rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+                if (!rc)
+                    g_alt_cmd_night_seq = seq;
+            }
+        } else if (key == ALT_COMMAND_SHOW_UI && seq != 0 &&
+                   g_alt_commands.live && g_alt_commands.generation == gen) {
+            if (seq < g_alt_cmd_ui_seq) {
+                rc = ALT_CMD_SUPERSEDED;
+            } else {
+                if (seq > g_alt_cmd_ui_seq) {
+                    ui_sup_count = alt_command_evict_show_ui_locked(ui_superseded);
+                }
+                rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
+                rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+                if (!rc)
+                    g_alt_cmd_ui_seq = seq;
+            }
+        } else {
+            rc = alt_command_offer(&g_alt_commands, item, &replaced, &has_replaced);
+            rc = rc == -1 ? kUnsupportedErr : rc == -2 ? kNoResourcesErr : rc;
+        }
     }
-    pthread_cond_signal(g_alt_cmd_clock.active);
+    if (!rc)
+        pthread_cond_signal(g_alt_cmd_clock.active);
     pthread_mutex_unlock(&g_alt_cmd_lock);
     for (i = 0; i < count; ++i)
         alt_command_dispose(&retired[i], ALT_CMD_SUPERSEDED, 0);
+    for (i = 0; i < ui_sup_count; ++i)
+        alt_command_dispose(&ui_superseded[i], ALT_CMD_SUPERSEDED, 1);
     if (has_replaced)
         alt_command_dispose(&replaced, ALT_CMD_SUPERSEDED, 1);
     if (rc)
         alt_command_dispose(&item, rc, 0);
     return rc;
+}
+static int alt_send_async_for_gen_key(uint32_t gen, void *cmd, void *completion, void *ctx,
+                                      unsigned key) {
+    return alt_send_async_for_gen_key_seq(gen, cmd, completion, ctx, key, 0);
 }
 static int alt_command_zoom(uint32_t gen, int steps) {
     alt_cmd_item_t retired[ALT_COMMAND_CAPACITY];
@@ -213,6 +300,8 @@ static void alt_command_worker_shutdown(void) {
     uint64_t deadline;
     pthread_mutex_lock(&g_alt_cmd_lock);
     g_alt_cmd_shutdown = 1;
+    g_alt_cmd_night_gen = 0;
+    g_alt_cmd_night_seq = 0;
     count = alt_command_generation(&g_alt_commands, g_alt_commands.generation, 0, retired);
     pthread_cond_broadcast(g_alt_cmd_clock.active);
     if (g_alt_cmd_created) {

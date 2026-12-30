@@ -39,6 +39,22 @@ static void audio_format_to_bus(uint8_t fmt)
     bus_send(EVT_AUDIO_FORMAT, BUS_FLAG_STICKY | BUS_FLAG_BINARY, &fmt, 1u);
 }
 
+static int audio_ack_bus_ready(void)
+{
+    return bus_is_connected() ? 1 : 0;
+}
+
+static void audio_type_ack_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
+{
+    (void)type; (void)flags; (void)ctx;
+    if (len < 1u || payload[0] == 0u) {
+        LOG_WARN(LOG_MODULE, "CMD_AUDIO_TYPE_ACK rejected len=%u type=%u",
+                 (unsigned)len, len ? payload[0] : 0u);
+        return;
+    }
+    spa_audio_on_hmi_ack((int)payload[0]);
+}
+
 static void spatial_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
 {
     int enable;
@@ -54,6 +70,13 @@ static void spatial_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload,
              enable ? "on" : "off");
 }
 
+static int audio_cfg_clamp_trim(int8_t db)
+{
+    if (db < -6) return -6;
+    if (db > 6) return 6;
+    return (int)db;
+}
+
 static void audio_cfg_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx)
 {
     int h20, h51;
@@ -62,10 +85,44 @@ static void audio_cfg_on_cmd(uint16_t type, uint8_t flags, const uint8_t *payloa
         LOG_WARN(LOG_MODULE, "CMD_AUDIO_CFG rejected len=%u", (unsigned)len);
         return;
     }
+    if (len >= 9u && payload[2] > 1u) {
+        LOG_WARN(LOG_MODULE, "CMD_AUDIO_CFG rejected hbm512=%u", (unsigned)payload[2]);
+        return;
+    }
+    if (len == 10u || (len >= 11u && (payload[9] > 1u || payload[10] > 1u))) {
+        LOG_WARN(LOG_MODULE, "CMD_AUDIO_CFG rejected centre management len=%u", (unsigned)len);
+        return;
+    }
     h20 = payload[0] ? 1 : 0;
     h51 = payload[1] ? 1 : 0;
     __atomic_store_n(&spa_height_20, h20, __ATOMIC_RELEASE);
     __atomic_store_n(&spa_height_51, h51, __ATOMIC_RELEASE);
+    if (len >= 9u) {
+        int hbm512 = payload[2] ? 1 : 0;
+        int c20    = audio_cfg_clamp_trim((int8_t)payload[3]);
+        int r20    = audio_cfg_clamp_trim((int8_t)payload[4]);
+        int c51    = audio_cfg_clamp_trim((int8_t)payload[5]);
+        int r51    = audio_cfg_clamp_trim((int8_t)payload[6]);
+        int c512   = audio_cfg_clamp_trim((int8_t)payload[7]);
+        int r512   = audio_cfg_clamp_trim((int8_t)payload[8]);
+        /* Older senders omit both flags and keep the default. */
+        int cm51   = len >= 11u ? payload[9] : 1;
+        int cm512  = len >= 11u ? payload[10] : 1;
+        __atomic_store_n(&spa_centre_mgmt_51, cm51, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_centre_mgmt_512, cm512, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_height_bm_512, hbm512, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_c_20, c20, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_r_20, r20, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_c_51, c51, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_r_51, r51, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_c_512, c512, __ATOMIC_RELEASE);
+        __atomic_store_n(&spa_trim_r_512, r512, __ATOMIC_RELEASE);
+        spa_settings_mark_received(4);
+        LOG_WARN(LOG_MODULE,
+                 "audio cfg h20=%d h51=%d hbm512=%d trim(2.0=%+d/%+d 5.1=%+d/%+d 5.1.2=%+d/%+d dB) cm51=%d cm512=%d",
+                 h20, h51, hbm512, c20, r20, c51, r51, c512, r512, cm51, cm512);
+        return;
+    }
     spa_settings_mark_received(4);
     LOG_WARN(LOG_MODULE, "audio height cfg h20=%d h51=%d (from CarplayBus)",
              h20, h51);
@@ -78,6 +135,8 @@ static void upmix_init(void)
     bus_on(CMD_UPMIX, upmix_on_cmd, NULL);
     bus_on(CMD_SPATIAL, spatial_on_cmd, NULL);
     bus_on(CMD_AUDIO_CFG, audio_cfg_on_cmd, NULL);
+    bus_on(CMD_AUDIO_TYPE_ACK, audio_type_ack_on_cmd, NULL);
+    spa_audio_set_hmi_ack_ready_fn(audio_ack_bus_ready);
     spa_audio_format_set_notifier(audio_format_to_bus);
     LOG_WARN(LOG_MODULE, "audio ctrl listeners registered (defaults: upmix=%s spatial=%d h20=%d h51=%d)%s",
              kLevelNames[spa_upmix_level],
@@ -90,6 +149,8 @@ static void upmix_init(void)
 static void upmix_shutdown(void)
 {
     spa_audio_format_set_notifier(NULL);
+    spa_audio_set_hmi_ack_ready_fn(NULL);
+    bus_off(CMD_AUDIO_TYPE_ACK);
     bus_off(CMD_AUDIO_CFG);
     bus_off(CMD_UPMIX);
     bus_off(CMD_SPATIAL);

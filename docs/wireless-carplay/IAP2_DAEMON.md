@@ -285,15 +285,23 @@ firmware's own `uaputl` help. Once the graft connects, the daemon installs the I
 verified free slot in the documented 0–3 range. It retries for 10 seconds if
 the AP is not yet ready. Before writing, it queries the driver's custom IE
 list: an empty slot is set, the same IE and mask are left alone, and a slot
-containing another IE is rejected. The set is checked by readback. A QNX
-monitor repeats this check every five seconds while the graft is connected, so a cleared slot is restored
-after an AP restart. QNX/ARM QEMU exercised the installer, readback, and
-restoration through a disposable fake `uaputl` (`probes/qemu_wifi_ie.py`):
-two writes, seven queries, and a simulated AP reset completed. A second QNX
-run returned `AP unavailable` for the first three queries, then installed,
-restored after an AP reset, and removed the IE (ten queries total;
-`out/qemu_wifi_ie_delayed_ap.log`). The same
-probe now exercises `remove_on_qnx`: it clears the configured slot only if
+containing another IE is rejected. The set is checked by readback.
+
+The monitor watches interface changes, AP config rewrites and standby wake
+passively. Periodic IE checks and post-start BSS polling default to off.
+After three failed BSS checks or three failed post-start IE restorations,
+the daemon allows reconnects and pauses radio commands. It retries while
+media is idle after 30, 60, 120 and 240 seconds, then every 300 seconds.
+A passive restart signal can advance the next attempt. The daemon confirms
+the AP is running and restores the IE before attempting WMM and TX tuning.
+Success resets the delay. An incomplete command leaves the control marker
+in place and stops the monitor. Timed retries only apply to completed commands.
+
+The QNX/ARM QEMU harness `probes/qemu_wifi_ie.py` uses a disposable fake
+`uaputl`. Run it with `--bss-errors-qemu` for retry timing and media deferral,
+`--timeout-qemu` for the persistent control marker, or `--delayed-ap-qemu`
+for an initially unavailable AP. The default probe exercises installation,
+AP reset and removal. The removal step clears the configured slot only if
 the readback bytes match this mod's Device IE, then verifies an empty slot.
 The production daemon exposes that operation as `--clear-ie` for the native
 wireless supervisor after a wired takeover or daemon exit. The QNX
@@ -306,6 +314,15 @@ restart on the HU remain outstanding. The parser follows the `Index`,
 <a id="carplay-control-discovery"></a>
 
 ## 🌐 CarPlay Control discovery
+
+During recovery without RFCOMM, the daemon first discovers an eligible
+phone and checks TCP reachability. If SI accepts the synthetic START within
+two seconds of that check and before the probe deadline, the first Connect
+can use the open probe socket once. The matched phone, generation and
+configuration must still agree. A reset, BSS stop or standby discards the
+socket. A closed socket, pending data or a failed nonblocking check triggers
+fresh discovery. HTTP failures retain the usual retry pause and subsequent
+attempts use fresh discovery. RFCOMM probes still close their sockets.
 
 After sending `CarPlayStartSession`, a separate
 worker browses `_carplay-ctrl._tcp` on `uap0` through the firmware's
@@ -375,6 +392,16 @@ returned `0` and manager teardown completed. That early daemon test did not clos
 current stock210 owner build requires bridge QUIESCE before termination;
 [ownership and drain](STOCK210_RECEIVER_LIFECYCLE.md#queue-and-owner-lifecycle)
 cover the later implementation and combined test.
+
+The phone can also report wireless CarPlay as unavailable and then available
+again (`WirelessCarPlayUpdate`, 0x4E0D) while RFCOMM stays connected, for
+example when its Wi-Fi is switched off and on. It cannot join the access point
+without a new `CarPlayStartSession`, so the daemon offers one session on that
+change through the same START gate. If the old session still counts as running,
+the offer waits for its end. The first `available` status on a link starts
+nothing: the phone's `CarPlayAvailability` does. Host tests drive the daemon
+loop with a synthetic phone; the messages a real iPhone sends when its Wi-Fi is
+toggled have not been captured.
 
 <a id="combined-receiver-test-record"></a>
 

@@ -27,6 +27,11 @@ public final class TransportDevicePatch {
     static final String LAST_MODE_PREDICATE = ROOT + "AutomaticDeviceActivator$LastModeTracker$1$1";
     static final String INTER_APP = ROOT + "TMInterAppHandler";
     static final String CARPLAY_PAUSE_ACTION = ROOT + "smartphone/carplay/CarPlayDSIManager$2";
+    static final String REMINDER = "de/audi/app/wirelesscharging/core/ReminderPopupHandler";
+    static final String REMINDER_LISTENER = REMINDER + "$ReminderTMUpdateListener";
+    static final String REMINDER_SERVICE_PROVIDER = "de/audi/app/wirelesscharging/core/WirelessChargingServiceProvider";
+    static final String TM_DTO = "de/audi/atip/interapp/terminalmode/TerminalModeDevice";
+    static final String TM_LISTENER_BASE = "de/audi/atip/interapp/terminalmode/DefaultTerminalModeUpdateListener";
     static final String CO_MA_SMARTPHONE = "de/audi/app/connectivity/manager/contents/CoMaDeviceSmartphone";
     static final String READY_FOR_CONNECT = ROOT + "device/TMDeviceControl$SM$BaseState$DiscoveredState$ReadyForConnect";
     static final String TM_CONTROL = ROOT + "device/TMDeviceControl";
@@ -174,6 +179,17 @@ public final class TransportDevicePatch {
                                    "(" + CONTROL + STATE_MACHINE + "I)V", false));
         return code;
     }
+    /** TMDeviceControl.deviceDiscovered(PhysicalDevice): observe(this, this.sm, dev). */
+    static InsnList observeDeviceDiscovered() {
+        InsnList code = new InsnList();
+        code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        code.add(new FieldInsnNode(Opcodes.GETFIELD, TM_CONTROL, "sm", STATE_MACHINE));
+        code.add(new VarInsnNode(Opcodes.ALOAD, 1));
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, POLICY, "observeDeviceDiscovered",
+                                   "(" + CONTROL + STATE_MACHINE + "Ljava/lang/Object;)V", false));
+        return code;
+    }
     /** ReadyForConnect.activate(): resume a live SI session instead of entering Connecting. */
     static InsnList guardReadyActivate() {
         InsnList code = new InsnList();
@@ -246,14 +262,25 @@ public final class TransportDevicePatch {
                     AbstractInsnNode after = n.getNext();
                     removeBackward(m.instructions, n, 1); // INVOKESTATIC
                     removeForward(m.instructions, after, 3); // IFEQ + RETURN + LabelNode
+                } else if (call.name.equals("activeForPhoneReminder")) {
+                    m.instructions.remove(n.getPrevious()); // ALOAD 0 (listener)
+                    m.instructions.set(n, new MethodInsnNode(Opcodes.INVOKEVIRTUAL, TM_DTO, "isActive", "()Z", false));
+                    m.access &= ~Opcodes.ACC_SYNCHRONIZED;
+                } else if (call.name.equals("isReminderListenerStopped")) {
+                    AbstractInsnNode after = n.getNext();
+                    removeBackward(m.instructions, n, 2); // ALOAD 0 + INVOKESTATIC
+                    removeForward(m.instructions, after, 3); // IFEQ + RETURN + LabelNode
+                } else if (call.name.equals("onReminderServiceStopped")) {
+                    removeBackward(m.instructions, n, 3); // ALOAD 0 + GETFIELD service + INVOKESTATIC
                 } else if (call.name.equals("isSmartphonePropertyConnected")) {
                     removeBackward(m.instructions, n, 6); // 5 stack insns + INVOKESTATIC
                 } else if (call.name.equals("interceptAttachedDelete")) {
                     AbstractInsnNode after = n.getNext();
                     removeBackward(m.instructions, n, 9); // 8 stack insns + INVOKESTATIC
                     removeForward(m.instructions, after, 3); // IFEQ + RETURN + LabelNode
-                } else if (call.name.equals("observeDsiConnectionState")) {
-                    removeBackward(m.instructions, n, 5); // ALOAD 0 + ALOAD 0 + GETFIELD sm + ILOAD 1 + INVOKESTATIC
+                } else if (call.name.equals("observeDsiConnectionState")
+                        || call.name.equals("observeDeviceDiscovered")) {
+                    removeBackward(m.instructions, n, 5); // ALOAD 0 + ALOAD 0 + GETFIELD sm + (ILOAD|ALOAD) 1 + INVOKESTATIC
                 } else if (call.name.equals("interceptReadyActivate")) {
                     AbstractInsnNode after = n.getNext();
                     removeBackward(m.instructions, n, 6); // 5 stack insns + INVOKESTATIC
@@ -309,6 +336,14 @@ public final class TransportDevicePatch {
             return hash.equals("81b0db857f5e372033669df864d0336cb305343b90d0481edbfc89ae467fd19a") // US/EU
                 || hash.equals("511190c082112719785a2f1587d535dfeafcb784f6eb00364f4f437cbf33e7c4") // CN MU1003
                 || hash.equals("f146cbdce9921973e108d67547c6d5a84fb4ac5f87129d8523f89c85c2d0efac"); // CN MU1404
+        }
+        if (name.equals(REMINDER_LISTENER)) {
+            return hash.equals("7bc52d24c22b05707f951a40025ce1192e77e00de25fbe1467dec78640b57732") // EU MU1329, US MU1316, CN MU1003
+                || hash.equals("ca5d0fbd54cc453ac7cad73174254435baa45d37c07bff41f8cecd5f2f0a5e84"); // CN MU1301, CN MU1404
+        }
+        if (name.equals(REMINDER_SERVICE_PROVIDER)) {
+            return hash.equals("70355d2cc55c35c98d2a93dc1f76f8a44e98b510f56ec76a43221a2b52cc6c2a") // EU MU1329, US MU1316, CN MU1003
+                || hash.equals("431845f4c9ca3201524a6a5fcaa18c8b296940359da90e0b875946639c2816cf"); // CN MU1301, CN MU1404
         }
         if (name.equals(CO_MA_SMARTPHONE)) {
             return hash.equals("2929970ccd486e6a5123a2f0e17d92db49234bdd1693c3cc6e30aa1abbfc9836") // US/EU/CN MU1003
@@ -437,6 +472,57 @@ public final class TransportDevicePatch {
                     edits++;
                 }
             }
+        } else if (name.equals(REMINDER_LISTENER)) {
+            expectedEdits = 2;
+            for (MethodNode m : c.methods) {
+                if (!m.name.equals("updateActiveDeviceState") || !m.desc.equals("(L" + TM_DTO + ";)V")) continue;
+                // Serialize live policy refreshes with stock listener delivery (including access$602 + EPS update).
+                m.access |= Opcodes.ACC_SYNCHRONIZED;
+                // Abort late OSGi callbacks captured before WirelessChargingServiceProvider.stopService()
+                // before either the stock setter or setExtendedPowerState() runs.
+                InsnList stoppedGuard = new InsnList();
+                LabelNode cont = new LabelNode();
+                stoppedGuard.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                stoppedGuard.add(new MethodInsnNode(Opcodes.INVOKESTATIC, POLICY,
+                    "isReminderListenerStopped", "(L" + TM_LISTENER_BASE + ";)Z", false));
+                stoppedGuard.add(new JumpInsnNode(Opcodes.IFEQ, cont));
+                stoppedGuard.add(new InsnNode(Opcodes.RETURN));
+                stoppedGuard.add(cont);
+                m.instructions.insert(stoppedGuard);
+                edits++;
+                // Only the value stored by access$602. The diagnostic log still sees the real active state.
+                for (AbstractInsnNode n : m.instructions.toArray()) {
+                    if (!(n instanceof MethodInsnNode) || !(n.getNext() instanceof MethodInsnNode)) continue;
+                    MethodInsnNode call = (MethodInsnNode)n, setter = (MethodInsnNode)n.getNext();
+                    if (call.getOpcode() == Opcodes.INVOKEVIRTUAL && call.owner.equals(TM_DTO)
+                            && call.name.equals("isActive") && call.desc.equals("()Z")
+                            && setter.getOpcode() == Opcodes.INVOKESTATIC
+                            && setter.owner.equals(REMINDER) && setter.name.equals("access$602")
+                            && setter.desc.equals("(L" + REMINDER + ";Z)Z")) {
+                        m.instructions.insertBefore(n, new VarInsnNode(Opcodes.ALOAD, 0));
+                        m.instructions.set(n, new MethodInsnNode(Opcodes.INVOKESTATIC, POLICY,
+                            "activeForPhoneReminder", "(L" + TM_DTO + ";L" + TM_LISTENER_BASE + ";)Z", false));
+                        edits++;
+                    }
+                }
+            }
+        } else if (name.equals(REMINDER_SERVICE_PROVIDER)) {
+            expectedEdits = 1;
+            for (MethodNode m : c.methods) {
+                if (!m.name.equals("stopService") || !m.desc.equals("()V")) continue;
+                for (AbstractInsnNode n : m.instructions.toArray()) {
+                    if (n.getOpcode() == Opcodes.RETURN) {
+                        InsnList teardown = new InsnList();
+                        teardown.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                        teardown.add(new FieldInsnNode(Opcodes.GETFIELD, REMINDER_SERVICE_PROVIDER,
+                            "service", "Ljava/lang/Object;"));
+                        teardown.add(new MethodInsnNode(Opcodes.INVOKESTATIC, POLICY,
+                            "onReminderServiceStopped", "(Ljava/lang/Object;)V", false));
+                        m.instructions.insertBefore(n, teardown);
+                        edits++;
+                    }
+                }
+            }
         } else if (name.equals(CO_MA_SMARTPHONE)) {
             expectedEdits = 1;
             for (MethodNode m : c.methods) {
@@ -469,10 +555,14 @@ public final class TransportDevicePatch {
                 }
             }
         } else if (name.equals(TM_CONTROL)) {
-            expectedEdits = 1;
+            expectedEdits = 2;
             for (MethodNode m : c.methods) {
                 if (m.name.equals("setConnectionStateByDSIState") && m.desc.equals("(I)V")) {
                     m.instructions.insert(observeDsiState());
+                    edits++;
+                } else if (m.name.equals("deviceDiscovered")
+                        && m.desc.equals("(L" + PHYSICAL + ";)V")) {
+                    m.instructions.insert(observeDeviceDiscovered());
                     edits++;
                 }
             }
@@ -492,7 +582,12 @@ public final class TransportDevicePatch {
             for (String name : new String[] {PHYSICAL, NEW_DEVICE, AUTO_ACTIVATOR,
                                              LAST_MODE_TRACKER, LAST_MODE_PREDICATE, INTER_APP,
                                              CARPLAY_PAUSE_ACTION, CO_MA_SMARTPHONE,
-                                             READY_FOR_CONNECT, TM_CONTROL}) {
+                                             READY_FOR_CONNECT, TM_CONTROL, REMINDER_LISTENER,
+                                             REMINDER_SERVICE_PROVIDER}) {
+                // Only skip if the stripped stock jar omits ReminderPopupHandler altogether;
+                // an unknown hash on a present class fails loudly inside patch().
+                if ((name.equals(REMINDER_LISTENER) || name.equals(REMINDER_SERVICE_PROVIDER))
+                        && jar.getJarEntry(name + ".class") == null) continue;
                 Path output = Paths.get(args[1], name + ".class");
                 byte[] bytes = patch(name, read(jar, name));
                 Files.createDirectories(output.getParent());

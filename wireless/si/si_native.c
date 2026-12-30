@@ -71,7 +71,7 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
     }
     union { uint64_t alignment; unsigned char bytes[RECORD_SIZE]; } temporary;
     memset(&temporary,0,sizeof(temporary));
-    ((void (*)(void *))(uintptr_t)h->record_ctor)(temporary.bytes);
+    ((void *(*)(void *))(uintptr_t)h->record_ctor)(temporary.bytes);
     void *info=temporary.bytes+8;
     *(uint16_t *)((char *)info+8)=0x05ac;
     put(info,20,2); put(info,24,2);
@@ -83,7 +83,7 @@ static int upsert(void *ctx, uint32_t *id, const char *key, const char *name) {
         ((void (*)(void *,uint32_t,void *))(uintptr_t)h->upsert_commit)(dp,native_id,info);
     }
     for (unsigned i=0;i<4;++i)
-        ((void (*)(void *))(uintptr_t)h->string_dtor_plt)((char *)info+28+40*i);
+        ((void *(*)(void *))(uintptr_t)h->string_dtor_plt)((char *)info+28+40*i);
     if (!native_id || native_id!=*id || !find(dp,*id)) return SI_UNAVAILABLE;
     publish(ctx); return SI_OK;
 }
@@ -105,7 +105,14 @@ static int activate(void *ctx, uint32_t id, uint32_t app) {
     if ((int32_t)get(dp,1240)!=-1 && get(dp,1256)!=id) return SI_BUSY;
     if (!receiver_available()) return SI_BUSY;
     ((void (*)(void *,uint32_t,uint32_t))(uintptr_t)h->connect_fn)(ptr(c->controller),id,app);
-    return get(dp,1256)==id && get(dp,1240)==app ? SI_OK:SI_DENIED;
+    if (get(dp,1256)==id && get(dp,1240)==app) return SI_OK;
+    int coding_ok=((int (*)(void *,uint32_t,uint32_t))(uintptr_t)h->chk_app_dev)(dp,app,id);
+    int fec_ok=((int (*)(void *,uint32_t))(uintptr_t)h->chk_app_ok)(dp,app);
+    if (!coding_ok && !fec_ok) return SI_DENIED_FEC_CODING;
+    if (!coding_ok) return SI_DENIED_CODING;
+    if (!fec_ok) return SI_DENIED_FEC;
+    if (!((int (*)(void *,uint32_t,uint32_t))(uintptr_t)h->chk_dev_app)(dp,id,app)) return SI_DENIED_METHOD;
+    return SI_DENIED;
 }
 static int cancel(void *ctx, uint32_t id) {
     const struct si_cave_header *h=hdr();

@@ -434,10 +434,279 @@ public final class PadGesturesTest implements PadGestures.Output {
             + " vs " + clickX + "," + clickY);
     }
 
+    static void testDoubleTap() {
+        /* 1) Disabled by default: 2 quick taps and hardwareTap(t, true) never click. */
+        PadGesturesTest off = new PadGesturesTest();
+        check(!off.pad.doubleTapEnabled(), "doubleTapEnabled must default false");
+        off.sample(1, 400, 400, 0, 100);
+        off.sample(0, 400, 400, 0, 140);
+        off.sample(1, 405, 402, 0, 220);
+        off.sample(0, 405, 402, 0, 260);
+        off.pad.hardwareTap(270, true);
+        check(off.events.isEmpty(), "double-tap clicked while disabled");
+
+        /* 2) Enabled: single tap does not click; 2 clean taps click once at tap-1 rewound coords;
+         *    intervening hardwareTap(t, false) preserves tap-1; trailing hardwareTap(t, true) dedups. */
+        PadGesturesTest on = new PadGesturesTest();
+        on.pad.setDoubleTapEnabled(true);
+        check(on.pad.doubleTapEnabled(), "setDoubleTapEnabled(true) failed");
+        /* Move cursor off-center first so rewound coordinates are non-trivial. */
+        on.sample(1, 200, 200, 0, 10);
+        on.sample(1, 220, 200, 0, 30);
+        on.sample(1, 360, 280, 0, 80);
+        on.sample(0, 360, 280, 0, 100);
+        int aimX = on.pad.x(), aimY = on.pad.y();
+        check(on.events.isEmpty(), "move before double-tap clicked");
+
+        /* Tap 1 with tiny 10u jitter (< 14u deadzone), followed by TOUCH_PAD_TAPPED (isDoubleTap=false). */
+        on.sample(1, 500, 500, 0, 500);
+        on.sample(1, 508, 504, 0, 520);
+        on.sample(0, 508, 504, 0, 560);
+        check(on.events.isEmpty(), "single tap clicked");
+        on.pad.hardwareTap(570, false);
+        check(on.events.isEmpty(), "hardwareTap(false) clicked");
+
+        /* Tap 2 within 350ms gap and 160u distance, with 25u landing jitter (<= 42u -> still clean tap,
+         * but past 14u deadzone so cursor nudges slightly before tap-2 lift rewinds to aimX, aimY!). */
+        on.sample(1, 530, 510, 0, 660);
+        on.sample(1, 555, 510, 0, 680);
+        on.sample(0, 555, 510, 0, 710);
+        check(on.events.size() == 2 && on.events.get(0)[0] == 1 && on.events.get(1)[0] == 0,
+            "double-tap did not emit single click: " + on.events.size());
+        check(on.events.get(0)[1] == aimX && on.events.get(0)[2] == aimY,
+            "double-tap did not rewind to tap-1 position: got " + on.events.get(0)[1] + "," + on.events.get(0)[2]
+            + " vs " + aimX + "," + aimY);
+        /* Trailing hardware TOUCH_PAD_DOUBLETAPPED (even late with no new touch) must dedup! */
+        on.pad.hardwareTap(725, true);
+        check(on.events.size() == 2, "hardwareTap(true) double-clicked after software double-tap");
+        /* Even at +300ms with no new touch, late trailing hardwareTap must NOT double-click. */
+        on.events.clear();
+        on.sample(1, 500, 500, 0, 800);
+        on.sample(0, 500, 500, 0, 840);
+        on.sample(1, 502, 500, 0, 920);
+        on.sample(0, 502, 500, 0, 960);
+        check(on.events.size() == 2, "software double-tap failed before late-hw dedup test");
+        on.pad.hardwareTap(1260, true); /* +300ms later, zero new touches */
+        check(on.events.size() == 2, "late trailing hardwareTap(true) double-clicked");
+        on.events.clear();
+
+        /* 3) Hardware-first TOUCH_PAD_DOUBLETAPPED while tap-2 is still down defers to lift
+         *    so palm/drag/2F can still veto, then commits ONCE on clean tap-2 lift. */
+        on.sample(1, 500, 500, 0, 1500);
+        on.sample(0, 500, 500, 0, 1540);
+        on.sample(1, 504, 502, 0, 1640);
+        on.pad.hardwareTap(1660, true);
+        check(on.events.isEmpty(), "hardware-first TOUCH_PAD_DOUBLETAPPED committed before lift");
+        on.sample(0, 504, 502, 0, 1680);
+        check(on.events.size() == 2, "clean tap-2 lift did not commit single click");
+        on.events.clear();
+
+        /* 3b) Pure hardware-only TOUCH_PAD_DOUBLETAPPED (after >600ms quiet, even if prior
+         *     software double-tap had no trailing hardware report) clicks cleanly. */
+        on.pad.hardwareTap(2400, true);
+        check(on.events.size() == 2, "pure hardware-only TOUCH_PAD_DOUBLETAPPED did not click");
+        on.events.clear();
+
+        /* 4) Rejects: palm on release (HW before & after), phase-0 palm, long tap (>250ms),
+         *    dragged stroke (>42u), slow gap (>350ms, HW before & after), far taps (>160u, HW before & after). */
+        /* Palm flagged on tap-2 release: HW before AND after lift must emit 0 clicks. */
+        on.sample(1, 500, 500, 0, 3100);
+        on.sample(0, 500, 500, 0, 3140);
+        on.sample(1, 502, 500, 0, 3220);
+        on.pad.hardwareTap(3255, true);
+        on.pad.sample(0, 502, 500, 0, 0, true, 3260);
+        check(on.events.isEmpty(), "palm on 2nd tap release clicked (with pre-lift hardwareTap)");
+        on.pad.hardwareTap(3265, true);
+        check(on.events.isEmpty(), "hardwareTap overrode palm-on-release rejection");
+
+        /* Phase-0 palm (idle cancel(now)) followed by one tap + hardwareTap must emit 0 clicks. */
+        on.pad.cancel(3600);
+        on.sample(1, 500, 500, 0, 3700);
+        on.sample(0, 500, 500, 0, 3740);
+        on.pad.hardwareTap(3745, true);
+        check(on.events.isEmpty(), "phase-0 palm + single tap + hardwareTap clicked");
+        on.pad.clearTapCandidate(3745);
+
+        /* Long tap-1 (280ms) -> not armed. */
+        on.sample(1, 500, 500, 0, 4400);
+        on.sample(0, 500, 500, 0, 4680);
+        on.sample(1, 502, 500, 0, 4740);
+        on.sample(0, 502, 500, 0, 4780);
+        check(on.events.isEmpty(), "long tap-1 armed double-tap");
+        on.pad.clearTapCandidate(4780);
+
+        /* Dragged stroke (>42u) cancels pending tap-1 AND blocks trailing hardwareTap. */
+        on.sample(1, 500, 500, 0, 5000);
+        on.sample(0, 500, 500, 0, 5040);
+        on.sample(1, 500, 500, 0, 5120);
+        on.sample(1, 560, 500, 0, 5150); /* 60u > 42u */
+        on.sample(0, 560, 500, 0, 5170);
+        check(on.events.isEmpty(), "dragged tap-2 clicked");
+        on.pad.hardwareTap(5180, true);
+        check(on.events.isEmpty(), "hardwareTap overrode dragged tap-2 rejection");
+
+        /* Gap > 350ms does not click (even with HW before & after lift), but arms tap-2 as new tap-1. */
+        on.sample(1, 400, 400, 0, 5800);
+        on.sample(0, 400, 400, 0, 5840);
+        on.sample(1, 404, 400, 0, 6250); /* 410ms gap > 350ms */
+        on.pad.hardwareTap(6280, true);
+        on.sample(0, 404, 400, 0, 6290);
+        on.pad.hardwareTap(6295, true);
+        check(on.events.isEmpty(), "slow gap >350ms clicked (with hardwareTap)");
+        on.sample(1, 406, 402, 0, 6400); /* 110ms after new tap-1 -> clicks! */
+        on.sample(0, 406, 402, 0, 6440);
+        check(on.events.size() == 2, "3rd tap after expired tap-1 did not click");
+        on.events.clear();
+
+        /* Far taps (>160u apart) do not click even with HW before & after lift. */
+        on.sample(1, 200, 200, 0, 7200);
+        on.sample(0, 200, 200, 0, 7240);
+        on.sample(1, 400, 200, 0, 7340); /* 200u > 160u */
+        on.pad.hardwareTap(7370, true);
+        on.sample(0, 400, 200, 0, 7380);
+        on.pad.hardwareTap(7385, true);
+        check(on.events.isEmpty(), "far taps >160u clicked (with hardwareTap)");
+
+        /* 5) Interrupters cancel tap-1: 2-finger, palm, knobDown/postKnobTapGuard, cancel, disable. */
+        on.sample(1, 400, 400, 0, 7500);
+        on.sample(0, 400, 400, 0, 7540);
+        on.sample(2, 400, 400, 120, 7600);
+        on.sample(0, 400, 400, 0, 7640);
+        on.sample(1, 400, 400, 0, 7700);
+        on.sample(0, 400, 400, 0, 7740);
+        check(on.events.isEmpty(), "2-finger did not cancel tap-1");
+
+        on.pad.clearTapCandidate(7740);
+        on.sample(1, 400, 400, 0, 8000);
+        on.sample(0, 400, 400, 0, 8040);
+        on.pad.knobDown(8080);
+        on.pad.knobUp(8120);
+        on.events.clear();
+        /* Rebound tap within 200ms postKnobTapGuardUntil cannot arm tap-1;
+         * even if a second tap finishes AFTER the guard expires (8340..8380) and hardware
+         * reports TOUCH_PAD_DOUBLETAPPED at 8380, it MUST NOT click! */
+        on.sample(1, 400, 400, 0, 8160);
+        on.sample(0, 400, 400, 0, 8190);
+        on.pad.hardwareTap(8200, true);
+        on.sample(1, 400, 400, 0, 8340);
+        on.sample(0, 400, 400, 0, 8380);
+        on.pad.hardwareTap(8380, true);
+        check(on.events.isEmpty(), "post-knob rebound + hardwareTap after guard expiry triggered click");
+        /* A subsequent CLEAN 2-tap pair strictly after the rejected stroke DOES click (both orders). */
+        on.sample(1, 400, 400, 0, 8450);
+        on.sample(0, 400, 400, 0, 8490);
+        on.sample(1, 402, 400, 0, 8560);
+        on.pad.hardwareTap(8570, true);
+        on.sample(0, 402, 400, 0, 8590);
+        check(on.events.size() == 2, "clean 2-tap pair after post-knob guard failed to click");
+        on.events.clear();
+
+        on.pad.setDoubleTapEnabled(false);
+        on.sample(1, 400, 400, 0, 9500);
+        on.sample(0, 400, 400, 0, 9540);
+        on.sample(1, 400, 400, 0, 9620);
+        on.sample(0, 400, 400, 0, 9660);
+        check(on.events.isEmpty(), "disabling double-tap still clicked");
+    }
+
+    /** #230: Q5/Q7 rectangular All-In-Touch (80A/4M0) physical 1:1 mm normalization. */
+    static void testRectangularPad() {
+        PadGesturesTest rt = new PadGesturesTest();
+        check(!rt.pad.isRectangularPad()
+            && Math.abs(rt.pad.padScaleX() - 1.0) < 1e-9
+            && Math.abs(rt.pad.padScaleY() - 1.0) < 1e-9
+            && Math.abs(rt.pad.padScaleDist() - 1.0) < 1e-9, "default must be Round 1:1");
+
+        rt.pad.setRectangularPad(true);
+        check(rt.pad.isRectangularPad()
+            && Math.abs(rt.pad.padScaleX() - PadGestures.RECT_PAD_SCALE_X) < 1e-9
+            && Math.abs(rt.pad.padScaleY() - PadGestures.RECT_PAD_SCALE_Y) < 1e-9,
+            "setRectangularPad(true) scales mismatch");
+
+        /* Physical 10 mm movement along X (76.174 u -> 76 u) vs Y (79.294 u -> 79 u) on AIT
+         * must produce nearly identical isotropic cursor displacement (~134 px at Normal 0.72),
+         * matching the B9 round touchwheel (~134 px per 10 mm)! */
+        rt.sample(1, 200, 200, 0, 100);
+        rt.sample(1, 206, 200, 0, 120); /* 6 * 2.45 = 14.7 u >= 10 u deadzone -> anchors at (206,200) */
+        rt.sample(1, 282, 200, 0, 200); /* +76 u (~10 mm X) -> ~+134 px */
+        int dxPx = rt.pad.x() - 512;
+        rt.sample(0, 282, 200, 0, 220);
+
+        rt.pad.recenter();
+        rt.sample(1, 200, 200, 0, 300);
+        rt.sample(1, 200, 206, 0, 320); /* exit deadzone in Y */
+        rt.sample(1, 200, 285, 0, 400); /* +79 u (~10 mm Y) -> ~+134 px */
+        int dyPx = rt.pad.y() - 240;
+        rt.sample(0, 200, 285, 0, 420);
+        check(dxPx >= 131 && dxPx <= 137, "AIT 10mm X travel out of range: " + dxPx);
+        check(dyPx >= 131 && dyPx <= 137, "AIT 10mm Y travel out of range: " + dyPx);
+        check(Math.abs(dxPx - dyPx) <= 2, "AIT X/Y not physically isotropic: dx=" + dxPx + " dy=" + dyPx);
+
+        /* Double-tap on AIT: 70 u apart = ~9.2 mm > ~8.57 mm (160 u TW) -> rejected;
+         * 50 u apart = ~6.6 mm <= 160 u TW -> clicks cleanly! */
+        rt.pad.setDoubleTapEnabled(true);
+        rt.events.clear();
+        rt.sample(1, 300, 300, 0, 1000);
+        rt.sample(0, 300, 300, 0, 1040);
+        rt.sample(1, 370, 300, 0, 1120); /* 70 * 2.45 = 171.5 > 160 -> far */
+        rt.sample(0, 370, 300, 0, 1160);
+        check(rt.events.isEmpty(), "AIT far double-tap (>160 normalized u) clicked");
+        rt.sample(1, 300, 300, 0, 2000);
+        rt.sample(0, 300, 300, 0, 2040);
+        rt.sample(1, 350, 300, 0, 2120); /* 50 * 2.45 = 122.5 <= 160 -> clicks */
+        rt.sample(0, 350, 300, 0, 2160);
+        check(rt.events.size() == 2, "AIT nearby double-tap did not click");
+        rt.events.clear();
+
+        /* Mid-stroke geometry toggle must NEVER emit a false double-tap click or phantom 2F drag! */
+        rt.sample(1, 300, 300, 0, 2400);
+        rt.sample(0, 300, 300, 0, 2440);
+        rt.sample(1, 370, 300, 0, 2520);
+        rt.pad.setRectangularPad(false); /* switch mid-tap: clears tap candidate and defers until lift */
+        check(rt.pad.isRectangularPad(), "mid-stroke setRectangularPad must defer until lift");
+        rt.sample(0, 370, 300, 0, 2560);
+        check(rt.events.isEmpty(), "mid-tap geometry toggle emitted false double-tap click");
+        check(!rt.pad.isRectangularPad(), "deferred Round geometry did not apply on lift");
+
+        rt.sample(2, 400, 400, 100, 2700);
+        rt.sample(2, 420, 400, 100, 2740); /* 20 u < 24 u SWIPE_ENGAGE_PAD on Round -> undecided */
+        rt.pad.setRectangularPad(true); /* switch mid-2F stroke: defers until lift */
+        rt.sample(2, 420, 400, 100, 2780); /* zero additional motion must NOT trigger drag */
+        check(rt.events.isEmpty(), "mid-2F geometry toggle emitted phantom swipe drag");
+        rt.sample(0, 420, 400, 0, 2820);
+        check(rt.pad.isRectangularPad(), "deferred Rectangular geometry did not apply on 2F lift");
+        rt.events.clear();
+
+        /* 2-finger asymmetric pinch on AIT: 15 mm spread (~40 raw dist u, centroid +57 raw u)
+         * MUST commit P2_PINCH instead of being misclassified as swipe! */
+        rt.sample(2, 400, 400, 100, 3000);
+        rt.sample(2, 457, 400, 140, 3040);
+        check(!rt.events.isEmpty() && rt.events.get(0)[0] == 2,
+            "AIT asymmetric pinch wrongly committed swipe: " + (rt.events.isEmpty() ? "none" : "" + rt.events.get(0)[0]));
+        rt.sample(0, 457, 400, 0, 3080);
+        rt.events.clear();
+
+        /* 2-finger horizontal swipe on AIT: 15 mm parallel move (~114 raw u) commits P2_SWIPE
+         * and covers enough screen width for clean page flipping! */
+        rt.sample(2, 500, 400, 100, 4000);
+        rt.sample(2, 386, 400, 101, 4040);
+        check(rt.events.size() >= 2 && rt.events.get(0)[0] == 1, "AIT 2F swipe did not emit 1-contact drag");
+        int aitSwipeDx = rt.events.get(0)[1] - rt.events.get(rt.events.size() - 1)[1];
+        check(aitSwipeDx >= 400, "AIT 2F horizontal swipe too weak: " + aitSwipeDx);
+        rt.sample(0, 386, 400, 0, 4080);
+
+        /* Toggling back to Round restores exact 1.0 scaling. */
+        rt.pad.setRectangularPad(false);
+        check(!rt.pad.isRectangularPad() && Math.abs(rt.pad.padScaleX() - 1.0) < 1e-9,
+            "switching back to Round did not restore 1.0 scale");
+    }
+
     public static void main(String[] args) {
         new PadGesturesTest().test();
         testNoSnapping(false);
         testNoSnapping(true);
-        System.out.println("PadGesturesTest PASS (wake-only tap, click-lock+65ms rewind, constant linear 1:1, zero snapping, zero coasting, rim clamp, softTimeout, cursor-anchored 2f swipe+pinch, 30000 fuzz)");
+        testDoubleTap();
+        testRectangularPad();
+        System.out.println("PadGesturesTest PASS (wake-only tap, double-tap click+rewind+dedup, rectangular AIT 1:1 calibration, click-lock+65ms rewind, constant linear 1:1, zero snapping, zero coasting, rim clamp, softTimeout, cursor-anchored 2f swipe+pinch, 30000 fuzz)");
     }
 }

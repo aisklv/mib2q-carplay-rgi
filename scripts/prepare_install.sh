@@ -6,19 +6,20 @@
 #   ./scripts/prepare_install.sh [hook_dir]         # optional custom hook dir (default: build/wireless)
 #
 # Stages build/release/{install,uninstall,logging}/mod/ and writes three flat
-# M.I.B. release archives (each containing mod/ directly at the ZIP root):
+# M.I.B. release archives (each containing mod/ directly at the ZIP root), plus the
+# rescue card for a unit stuck on the boot logo (its files at the ZIP root):
 #   build/install_<stamp>.zip
 #   build/uninstall_<stamp>.zip
 #   build/logging_<stamp>.zip
+#   build/rescue_<stamp>.zip
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# The release always builds the full feature set with normal logging. Direct
-# hook and lab builds keep their own profiles.
-export HOOK_AUDIO=1 HOOK_WIRELESS=1 LOG=1
+# The release always builds the unified hook with normal logging and no lab/trace modes.
+export LOG=1
 export AUDIO_STATE_TRACE=0 ALTSCREEN_PACE_TRACE=0 LOG_RGD_PACKET_RAW=0
-export WIRELESS_ALT_QEMU=0 HTTP210_LAB=0
+export WIRELESS_ALT_QEMU=0 HTTP210_LAB=0 CARPLAY_CABIN_LAB=0
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 IN_ARG=""
@@ -53,7 +54,7 @@ BUILD_HUMAN="$(date '+%Y-%m-%d %H:%M')"
 if [ "$SKIP_BUILD" != "1" ]; then
   "$SCRIPT_DIR/build_java.sh"
   "$SCRIPT_DIR/build_renderers.sh"
-  "$SCRIPT_DIR/build_wireless.sh"
+  OUTDIR_REL=build/wireless "$SCRIPT_DIR/build_wireless.sh"
 fi
 
 # A caller may supply a separately built hook, so check the artifacts selected
@@ -69,6 +70,10 @@ done
 exports() {
   "$READELF" --dyn-syms --wide "$1" | awk '$7 != "UND" && $5 == "GLOBAL" { print $8 }'
 }
+if LC_ALL=C grep -aFq '/carplay-cabin-measure-v1' "$IN/libcarplay_hook.so"; then
+  echo "error: cabin measurement hook is lab-only" >&2
+  exit 1
+fi
 HOOK_EXPORTS=$(exports "$IN/libcarplay_hook.so")
 for sym in kill bind AirPlayReceiverServerCreate AirPlayReceiverServerSetDelegate HIDDevicePostReport \
            APSMFiPlatform_CreateSignature APSMFiPlatform_CopyCertificate \
@@ -82,11 +87,18 @@ fi
 if grep -aEq '/tmp/carplay_(state_trace|alt_pace)\.log|RGD 0x5201 raw|lab_http_request|CP_WIRELESS_ALT_QEMU' "$IN/libcarplay_hook.so"; then
   echo "error: diagnostic hook in $IN; a release requires the production profile" >&2; exit 1
 fi
+if [ -f "$PROJECT_DIR/build/maneuver_render" ]; then
+  if grep -aFq 'CR_DEBUG_GRID_BUILD' "$PROJECT_DIR/build/maneuver_render" ||
+     ! grep -aFq 'CR_RENDER_PROD_BUILD' "$PROJECT_DIR/build/maneuver_render"; then
+    echo "error: non-production or debug-grid maneuver_render in build/; rebuild with ./scripts/build_renderers.sh before packing" >&2; exit 1
+  fi
+fi
 
 OUT="$PROJECT_DIR/build/release"
 ZIP_OUT="$PROJECT_DIR/build/install_${CARPLAY_BUILD_STAMP}.zip"
 UNINSTALL_ZIP_OUT="$PROJECT_DIR/build/uninstall_${CARPLAY_BUILD_STAMP}.zip"
 LOGGING_ZIP_OUT="$PROJECT_DIR/build/logging_${CARPLAY_BUILD_STAMP}.zip"
+RESCUE_ZIP_OUT="$PROJECT_DIR/build/rescue_${CARPLAY_BUILD_STAMP}.zip"
 PKG="$OUT/install"
 MOD="$PKG/mod"
 UPKG="$OUT/uninstall"
@@ -99,10 +111,11 @@ SI="$PROJECT_DIR/deploy/smartphone_integrator"
 
 # Fail before replacing an existing output if any reviewed network resource changed.
 python3 "$PROJECT_DIR/scripts/network_patcher.py" status > /dev/null
-rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
+rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT" "$RESCUE_ZIP_OUT"
 mkdir -p "$HOOKS" "$ROOT/mnt/app/eso/hmi/lsd/jars" "$ROOT/mnt/app/eso/hmi/lsd/images/HMIEarlyAppsEvoHigh"
 
 cp "$PROJECT_DIR/install_MoreIncredibleBash/mod/custom.sh" "$PROJECT_DIR/install_MoreIncredibleBash/mod/command.sh" "$MOD/"
+cp "$PROJECT_DIR/wireless/integration/installer_wifi.sh" "$MOD/carplay/"
 cp "$SI/carplay_child.json" "$MOD/carplay/"
 cp "$PROJECT_DIR/deploy/lang/ldzip.py" "$MOD/carplay/ldzip.py"
 cp "$PROJECT_DIR/deploy/lang/upmix_lang.py" "$MOD/carplay/carplay_lang.py"   # CarPlay MMI texts (patch_lang)
@@ -122,6 +135,9 @@ for name,key in [('wifi_code.bin','code_sha256'),('wifi_state.bin','state_init_s
     if hashlib.sha256((p/name).read_bytes()).hexdigest()!=m[key]: raise SystemExit('network resource SHA mismatch: '+name)
 PYVERIFY
 mkdir -p "$UMOD/carplay" "$LMOD"
+for card in "$MOD" "$UMOD"; do
+    cp "$PROJECT_DIR"/deploy/binpatch/stock_guard.{py,sh} "$card/carplay/"
+done
 cp "$PROJECT_DIR/uninstall_MoreIncredibleBash/mod/"{command,custom}.sh "$UMOD/"
 cp "$PROJECT_DIR/wireless/integration/rc_local_manage.sh" "$UMOD/carplay/"
 chmod 755 "$UMOD/custom.sh" "$UMOD/command.sh" "$UMOD/carplay/rc_local_manage.sh"
@@ -197,7 +213,7 @@ python3 "$PROJECT_DIR/scripts/check_model_settings.py" "$SI/carplay.env" "$PROJE
 
 cp "$IN/libcarplay_hook.so" "$HOOKS/"
 cp "$IN/libcarplay_apac.so" "$HOOKS/"
-cp "$PROJECT_DIR/models/scene-masknet-c/scene_masknet_c.bin" "$HOOKS/"
+cp "$PROJECT_DIR/models/scene-masknet-v2/scene_masknet_v2.bin" "$HOOKS/"
 cp "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$HOOKS/"
 cp "$PROJECT_DIR/maneuver_render/resources/flag_atlas.rgba" "$HOOKS/"
 cp "$SI/carplay.env" "$SI"/carplay_{startup,monitor,processes,cleanup,ncm_cleanup}.sh "$HOOKS/"
@@ -243,6 +259,7 @@ rm -f "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
 ( cd "$PKG"  && COPYFILE_DISABLE=1 zip -qrX "$ZIP_OUT" mod )
 ( cd "$UPKG" && COPYFILE_DISABLE=1 zip -qrX "$UNINSTALL_ZIP_OUT" mod )
 ( cd "$LPKG" && COPYFILE_DISABLE=1 zip -qrX "$LOGGING_ZIP_OUT" mod )
+"$SCRIPT_DIR/pack_rescue.sh" "$RESCUE_ZIP_OUT"
 
 echo "Built $BUILD_HUMAN from $GIT_REV$GIT_DIRTY, audio: yes, wireless: yes"
 ( cd "$PKG" && find . -type f | sort )
@@ -250,3 +267,4 @@ echo "Staged:        build/release/{install,uninstall,logging}/mod"
 echo "Install zip:   build/$(basename "$ZIP_OUT")  (extract mod/ onto M.I.B. SD card root)"
 echo "Uninstall zip: build/$(basename "$UNINSTALL_ZIP_OUT")"
 echo "Logging zip:   build/$(basename "$LOGGING_ZIP_OUT")"
+echo "Rescue zip:    build/$(basename "$RESCUE_ZIP_OUT")  (extract over an M.I.B. 3.7.1 SD card)"

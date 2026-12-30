@@ -39,12 +39,12 @@ struct cf_obj {
     int refcnt;
     char *str;
     uint8_t *data;
-    long data_len;
+    int data_len;
     int64_t num;
     struct { struct cf_obj *k, *v; } kv[16];
     int kv_n;
     struct cf_obj *items[16];
-    long arr_n;
+    int arr_n;
 };
 
 static struct cf_obj *cf_alloc(uint32_t tid)
@@ -76,7 +76,7 @@ void CFRelease(const void *p)
     struct cf_obj *o = cf_check(p);
     if (--o->refcnt > 0) return;
     for (int i = 0; i < o->kv_n; ++i) { CFRelease(o->kv[i].k); CFRelease(o->kv[i].v); }
-    for (long i = 0; i < o->arr_n; ++i) CFRelease(o->items[i]);
+    for (int i = 0; i < o->arr_n; ++i) CFRelease(o->items[i]);
     free(o->str);
     free(o->data);
     o->magic = 0xDEADBEEFu;
@@ -94,23 +94,23 @@ void *CFStringCreateWithCString(void *a, const char *s, unsigned enc)
     o->str = strdup(s);
     return o;
 }
-int CFStringGetCString(const void *p, char *buf, long cap, unsigned enc)
+uint8_t CFStringGetCString(const void *p, char *buf, int cap, unsigned enc)
 {
     (void)enc;
     struct cf_obj *o = cf_check(p);
     assert(o->tid == CF_T_STR);
-    if ((long)strlen(o->str) + 1 > cap) return 0;
+    if (cap <= 0 || strlen(o->str) + 1 > (size_t)cap) return 0;
     strcpy(buf, o->str);
     return 1;
 }
-int CFEqual(const void *a, const void *b)
+uint8_t CFEqual(const void *a, const void *b)
 {
     struct cf_obj *oa = cf_check(a), *ob = cf_check(b);
     if (oa->tid != ob->tid) return 0;
-    if (oa->tid == CF_T_STR) return strcmp(oa->str, ob->str) == 0;
-    return oa == ob;
+    if (oa->tid == CF_T_STR) return strcmp(oa->str, ob->str) == 0 ? 1 : 0;
+    return oa == ob ? 1 : 0;
 }
-void *CFDictionaryCreateMutable(void *a, long c, const void *k, const void *v)
+void *CFDictionaryCreateMutable(void *a, int c, const void *k, const void *v)
 {
     (void)a; (void)c; (void)k; (void)v;
     return cf_alloc(CF_T_DICT);
@@ -146,12 +146,13 @@ int64_t CFDictionaryGetInt64(const void *d, const void *k, int *err)
     if (err) *err = 0;
     return v->num;
 }
-void CFDictionarySetInt64(void *d, const void *k, int64_t n)
+int CFDictionarySetInt64(void *d, const void *k, int64_t n)
 {
     struct cf_obj *v = cf_alloc(CF_T_NUM);
     v->num = n;
     CFDictionarySetValue(d, k, v);
     CFRelease(v);
+    return 0;
 }
 int CFDictionarySetCString(void *d, const void *k, const char *cstr, size_t len)
 {
@@ -167,30 +168,34 @@ int CFDictionarySetCString(void *d, const void *k, const char *cstr, size_t len)
     CFRelease(val);
     return 0;
 }
-void *CFArrayCreateMutable(void *a, long c, const void *cb)
+void *CFArrayCreateMutable(void *a, int c, const void *cb)
 {
     (void)a; (void)c; (void)cb;
     return cf_alloc(CF_T_ARR);
 }
-long CFArrayGetCount(const void *a) { struct cf_obj *o = cf_check(a); assert(o->tid == CF_T_ARR); return o->arr_n; }
-void *CFArrayGetValueAtIndex(const void *a, long i) { struct cf_obj *o = cf_check(a); assert(i >= 0 && i < o->arr_n); return o->items[i]; }
+int CFArrayGetCount(const void *a) { struct cf_obj *o = cf_check(a); assert(o->tid == CF_T_ARR); return o->arr_n; }
+void *CFArrayGetValueAtIndex(const void *a, int i) { struct cf_obj *o = cf_check(a); assert(i >= 0 && i < o->arr_n); return o->items[i]; }
 void CFArrayAppendValue(void *a, const void *v)
 {
     struct cf_obj *oa = cf_check(a), *ov = cf_check(v);
     assert(oa->tid == CF_T_ARR && oa->arr_n < 16);
     oa->items[oa->arr_n++] = (struct cf_obj *)CFRetain(ov);
 }
-void *CFDataCreate(void *a, const uint8_t *bytes, long len)
+void *CFDataCreate(void *a, const uint8_t *bytes, int len)
 {
     (void)a;
+    assert(len >= 0);
     struct cf_obj *o = cf_alloc(CF_T_DATA);
-    o->data = (uint8_t *)malloc((size_t)len);
-    memcpy(o->data, bytes, (size_t)len);
+    if (len > 0) {
+        o->data = (uint8_t *)malloc((size_t)len);
+        assert(o->data != NULL);
+        memcpy(o->data, bytes, (size_t)len);
+    }
     o->data_len = len;
     return o;
 }
 const uint8_t *CFDataGetBytePtr(const void *p) { struct cf_obj *o = cf_check(p); assert(o->tid == CF_T_DATA); return o->data; }
-long CFDataGetLength(const void *p) { struct cf_obj *o = cf_check(p); assert(o->tid == CF_T_DATA); return o->data_len; }
+int CFDataGetLength(const void *p) { struct cf_obj *o = cf_check(p); assert(o->tid == CF_T_DATA); return o->data_len; }
 
 /* Wireless hook symbols needed by iap_channel.c */
 int cp_pair_open(const uint8_t key[32], const uint8_t nonce[8],
@@ -207,6 +212,84 @@ static pthread_mutex_t g_test_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_sent_events;
 static uint8_t g_last_sent[64];
 static size_t g_last_sent_len;
+
+static pthread_t g_http_queue_thread;
+static int g_sess_ctrl_calls;
+static int g_sess_ctrl_off_thread_calls;
+static uint32_t g_sess_ctrl_last_flags;
+static char g_sess_ctrl_last_qual[32];
+static int64_t g_sess_ctrl_last_param_val;
+
+struct queued_http_job {
+    void (*fn)(void *);
+    void *ctx;
+};
+static struct queued_http_job g_http_jobs[16];
+static int g_http_job_count;
+
+static int test_async_http_enqueue(void (*fn)(void *), void *ctx)
+{
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_http_job_count < 16);
+    g_http_jobs[g_http_job_count].fn = fn;
+    g_http_jobs[g_http_job_count].ctx = ctx;
+    g_http_job_count++;
+    pthread_mutex_unlock(&g_test_lock);
+    return 0;
+}
+
+static int drain_test_http_queue(void)
+{
+    assert(pthread_equal(pthread_self(), g_http_queue_thread));
+    int ran = 0;
+    for (;;) {
+        struct queued_http_job job = { NULL, NULL };
+        pthread_mutex_lock(&g_test_lock);
+        if (g_http_job_count > 0) {
+            job = g_http_jobs[0];
+            for (int i = 1; i < g_http_job_count; ++i) g_http_jobs[i - 1] = g_http_jobs[i];
+            g_http_job_count--;
+        }
+        pthread_mutex_unlock(&g_test_lock);
+        if (!job.fn) break;
+        job.fn(job.ctx);
+        ran++;
+    }
+    return ran;
+}
+
+int AirPlayReceiverSessionControl(void *session, uint32_t flags, const void *command,
+                                  const void *qualifier, const void *params,
+                                  void **responseOut)
+{
+    (void)session;
+    (void)responseOut;
+    struct cf_obj *oc = cf_check(command);
+    assert(oc->tid == CF_T_STR && strcmp(oc->str, "disableBluetooth") == 0);
+    const char *qstr = "";
+    if (qualifier) {
+        struct cf_obj *oq = cf_check(qualifier);
+        assert(oq->tid == CF_T_STR);
+        qstr = oq->str;
+    }
+    int64_t pval = -1;
+    if (params) {
+        cf_check(params);
+        void *k = CFStringCreateWithCString(NULL, "tag", 0x08000100);
+        pval = CFDictionaryGetInt64(params, k, NULL);
+        CFRelease(k);
+    }
+    pthread_mutex_lock(&g_test_lock);
+    g_sess_ctrl_calls++;
+    if (!pthread_equal(pthread_self(), g_http_queue_thread)) {
+        g_sess_ctrl_off_thread_calls++;
+    }
+    g_sess_ctrl_last_flags = flags;
+    snprintf(g_sess_ctrl_last_qual, sizeof(g_sess_ctrl_last_qual), "%s", qstr);
+    g_sess_ctrl_last_param_val = pval;
+    pthread_mutex_unlock(&g_test_lock);
+    return 0;
+}
 
 typedef void (*send_comp_fn)(int, void *, void *);
 int AirPlayReceiverSessionSendCommand(void *session, void *cmd, void *comp, void *ctx)
@@ -254,6 +337,8 @@ static int listen_loopback(uint16_t port)
 int main(void)
 {
     assert(setenv("CARPLAY_DIO_OWNER_MODE", "wireless", 1) == 0);
+    g_http_queue_thread = pthread_self();
+    cp_iap_channel_set_async_http_fn(test_async_http_enqueue);
     int daemon_lfd = listen_loopback((uint16_t)CP_IAP_DAEMON_PORT);
     struct cf_obj *session = cf_alloc(CF_T_SESS);
 
@@ -291,11 +376,23 @@ int main(void)
     assert(data_port == 6200 || data_port == 6100 || data_port == 5010);
     CFRelease(k_port); CFRelease(k_streams); CFRelease(sreq); CFRelease(sresp);
 
-    /* 3. disableBluetooth BEFORE RECORD + proven round-trip MUST be suppressed! */
+    /* 3. disableBluetooth BEFORE RECORD + proven round-trip MUST be deferred (not dropped, not off-queue)!
+     *    Release caller refs immediately to verify hook owns its own CFRetain/CFRelease cleanly. */
     void *cmd_dbt = CFStringCreateWithCString(NULL, "disableBluetooth", 0x08000100);
-    hook_control_ctx_t c_dbt = { .session = session, .command = cmd_dbt, .handled = 0, .result = 0 };
+    void *dbt_qual = CFStringCreateWithCString(NULL, "bt-qual-1", 0x08000100);
+    void *dbt_params = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    void *k_tag = CFStringCreateWithCString(NULL, "tag", 0x08000100);
+    CFDictionarySetInt64(dbt_params, k_tag, 42);
+    hook_control_ctx_t c_dbt = {
+        .session = session, .flags = 1u, .command = cmd_dbt,
+        .qualifier = dbt_qual, .params = dbt_params, .handled = 0, .result = 0
+    };
     cp_iap_channel_on_control(&c_dbt);
+    CFRelease(dbt_qual);
+    CFRelease(dbt_params);
     assert(c_dbt.handled == 1 && c_dbt.result == 0);
+    assert(drain_test_http_queue() == 0);
+    assert(g_sess_ctrl_calls == 0);
 
     /* 4. RTSP RECORD -> worker connects to daemon after settle. */
     cp_iap_channel_on_record(session);
@@ -351,10 +448,37 @@ int main(void)
     assert(recv(dfd, rx, 4, MSG_WAITALL) == 4 && memcmp(rx, "PONG", 4) == 0);
     CFRelease(payload); CFRelease(k_data); CFRelease(cparams); CFRelease(cmd_iap);
 
+    /* 7b. After bidirectional proof (tx>0 && rx>0), iap_channel_worker MUST NOT call
+     *     AirPlayReceiverSessionControl off-queue! Even on a QUIET session (zero further
+     *     RTSP commands), proof completion schedules ONE async job on http_queue. */
+    for (int i = 0; i < 50; ++i) {
+        pthread_mutex_lock(&g_test_lock);
+        int qn = g_http_job_count;
+        pthread_mutex_unlock(&g_test_lock);
+        if (qn > 0) break;
+        usleep(10000);
+    }
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_sess_ctrl_calls == 0 && g_sess_ctrl_off_thread_calls == 0);
+    assert(g_http_job_count == 1);
+    pthread_mutex_unlock(&g_test_lock);
+
+    assert(drain_test_http_queue() == 1);
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_sess_ctrl_calls == 1 && g_sess_ctrl_off_thread_calls == 0);
+    assert(g_sess_ctrl_last_flags == 1u);
+    assert(strcmp(g_sess_ctrl_last_qual, "bt-qual-1") == 0);
+    assert(g_sess_ctrl_last_param_val == 42);
+    pthread_mutex_unlock(&g_test_lock);
+    /* No duplicate jobs scheduled. */
+    assert(drain_test_http_queue() == 0);
+
     /* 8. disableBluetooth NOW (proven active + daemon + tx_ok + rx_cnt) MUST be allowed! */
     hook_control_ctx_t c_dbt2 = { .session = session, .command = cmd_dbt, .handled = 0, .result = 0 };
     cp_iap_channel_on_control(&c_dbt2);
     assert(c_dbt2.handled == 0);
+    assert(drain_test_http_queue() == 0);
+    assert(g_sess_ctrl_calls == 1);
 
     /* 8b. Scoped type-130 TEARDOWN clears DataStream listener/client ONLY, preserving worker + iAPSendMessage relay! */
     void *treq = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
@@ -385,16 +509,112 @@ int main(void)
     dfd = accept(daemon_lfd, NULL, NULL);
     assert(dfd >= 0);
     usleep(30000);
-    hook_control_ctx_t c_dbt3 = { .session = session, .command = cmd_dbt, .handled = 0, .result = 0 };
+    void *dbt_params3 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    CFDictionarySetInt64(dbt_params3, k_tag, 99);
+    hook_control_ctx_t c_dbt3 = {
+        .session = session, .flags = 1u, .command = cmd_dbt,
+        .qualifier = NULL, .params = dbt_params3, .handled = 0, .result = 0
+    };
     cp_iap_channel_on_control(&c_dbt3);
+    CFRelease(dbt_params3);
     assert(c_dbt3.handled == 1 && c_dbt3.result == 0);
+
+    /* 8d. Once bidirectional proof returns, an async job is queued on http_queue; if a direct
+     *     disableBluetooth arrives first on http_queue, it clears pending state so draining the
+     *     already-queued async job does NOT duplicate AirPlayReceiverSessionControl! */
+    assert(send(dfd, marker, sizeof(marker), 0) == (ssize_t)sizeof(marker));
+    for (int i = 0; i < 100; ++i) {
+        pthread_mutex_lock(&g_test_lock);
+        int got = g_sent_events;
+        pthread_mutex_unlock(&g_test_lock);
+        if (got >= 2) break;
+        usleep(10000);
+    }
+    void *cmd_iap3 = CFStringCreateWithCString(NULL, "iAPSendMessage", 0x08000100);
+    void *cparams3 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    void *k_data3 = CFStringCreateWithCString(NULL, "data", 0x08000100);
+    void *payload3 = CFDataCreate(NULL, (const uint8_t *)"RPRV", 4);
+    CFDictionarySetValue(cparams3, k_data3, payload3);
+    hook_control_ctx_t c_iap3 = { .session = session, .command = cmd_iap3, .params = cparams3 };
+    cp_iap_channel_on_control(&c_iap3);
+    assert(c_iap3.handled == 1 && c_iap3.result == 0);
+    assert(recv(dfd, rx, 4, MSG_WAITALL) == 4 && memcmp(rx, "RPRV", 4) == 0);
+    CFRelease(payload3); CFRelease(k_data3); CFRelease(cparams3); CFRelease(cmd_iap3);
+    for (int i = 0; i < 50; ++i) {
+        pthread_mutex_lock(&g_test_lock);
+        int qn = g_http_job_count;
+        pthread_mutex_unlock(&g_test_lock);
+        if (qn > 0) break;
+        usleep(10000);
+    }
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_http_job_count == 1 && g_sess_ctrl_calls == 1);
+    pthread_mutex_unlock(&g_test_lock);
+
+    hook_control_ctx_t c_dbt4 = { .session = session, .flags = 1u, .command = cmd_dbt, .handled = 0, .result = 0 };
+    cp_iap_channel_on_control(&c_dbt4);
+    assert(c_dbt4.handled == 0);
+    /* Draining the already-queued async job MUST be a safe no-op! */
+    assert(drain_test_http_queue() == 1);
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_sess_ctrl_calls == 1 && g_sess_ctrl_off_thread_calls == 0);
+    pthread_mutex_unlock(&g_test_lock);
+
+    /* 8e. Teardown while an async replay job is STILL queued on http_queue:
+     *     teardown cancels pending state, and draining the stale job afterward MUST NOT call sess_ctrl! */
+    close(dfd);
+    dfd = accept(daemon_lfd, NULL, NULL);
+    assert(dfd >= 0);
+    usleep(30000);
+    void *dbt_params5 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    CFDictionarySetInt64(dbt_params5, k_tag, 123);
+    hook_control_ctx_t c_dbt5 = {
+        .session = session, .flags = 1u, .command = cmd_dbt,
+        .qualifier = NULL, .params = dbt_params5, .handled = 0, .result = 0
+    };
+    cp_iap_channel_on_control(&c_dbt5);
+    CFRelease(dbt_params5);
+    assert(c_dbt5.handled == 1 && c_dbt5.result == 0);
+    assert(send(dfd, marker, sizeof(marker), 0) == (ssize_t)sizeof(marker));
+    for (int i = 0; i < 100; ++i) {
+        pthread_mutex_lock(&g_test_lock);
+        int got = g_sent_events;
+        pthread_mutex_unlock(&g_test_lock);
+        if (got >= 3) break;
+        usleep(10000);
+    }
+    void *cmd_iap4 = CFStringCreateWithCString(NULL, "iAPSendMessage", 0x08000100);
+    void *cparams4 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+    void *k_data4 = CFStringCreateWithCString(NULL, "data", 0x08000100);
+    void *payload4 = CFDataCreate(NULL, (const uint8_t *)"TRDN", 4);
+    CFDictionarySetValue(cparams4, k_data4, payload4);
+    hook_control_ctx_t c_iap4 = { .session = session, .command = cmd_iap4, .params = cparams4 };
+    cp_iap_channel_on_control(&c_iap4);
+    assert(recv(dfd, rx, 4, MSG_WAITALL) == 4 && memcmp(rx, "TRDN", 4) == 0);
+    CFRelease(payload4); CFRelease(k_data4); CFRelease(cparams4); CFRelease(cmd_iap4);
+    for (int i = 0; i < 50; ++i) {
+        pthread_mutex_lock(&g_test_lock);
+        int qn = g_http_job_count;
+        pthread_mutex_unlock(&g_test_lock);
+        if (qn > 0) break;
+        usleep(10000);
+    }
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_http_job_count == 1);
+    pthread_mutex_unlock(&g_test_lock);
+
+    CFRelease(k_tag);
     CFRelease(cmd_dbt);
 
-    /* 9. Clean teardown joins worker without leaks or double-close. */
+    /* 9. Clean teardown joins worker without leaks or double-close, and cancels the queued job. */
     cp_iap_channel_teardown(session, NULL);
+    assert(drain_test_http_queue() == 1);
+    pthread_mutex_lock(&g_test_lock);
+    assert(g_sess_ctrl_calls == 1 && g_sess_ctrl_off_thread_calls == 0);
+    pthread_mutex_unlock(&g_test_lock);
     close(dfd);
     close(daemon_lfd);
     CFRelease(session);
-    puts("iap_channel runtime: CFString key, PF fixed port, RECORD relay, scoped 130 teardown, reconnect gate reset PASS");
+    puts("iap_channel runtime: CFString key, PF fixed port, RECORD relay, async http_queue disableBluetooth replay, teardown fence, scoped 130 teardown, reconnect gate reset PASS");
     return 0;
 }

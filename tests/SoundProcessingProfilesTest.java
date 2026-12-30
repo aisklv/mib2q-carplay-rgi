@@ -63,6 +63,7 @@ public final class SoundProcessingProfilesTest {
     static final List<Integer> sentSurroundOnOff = new ArrayList<Integer>();
     static final List<Integer> sentSurroundDelta = new ArrayList<Integer>();
     static final List<Integer> sentThreeD = new ArrayList<Integer>();
+    static final List<Integer> firedSmEvents = new ArrayList<Integer>();
     static boolean onHmiThread;
     static int checks;
     static int ampSurroundLevel = 5;
@@ -131,6 +132,10 @@ public final class SoundProcessingProfilesTest {
         HMIService hmi = proxy(HMIService.class, (o, m, a) -> {
             if (m.getName().equals("getEventDispatcher")) return dispatcher;
             if (m.getName().equals("getModel")) return null;
+            if (m.getName().equals("fireSMEventFromModelId")) {
+                firedSmEvents.add((Integer) a[0]);
+                return null;
+            }
             throw new AssertionError(m.getName());
         });
         IStorageAccess storage = proxy(IStorageAccess.class, (o, m, a) -> {
@@ -178,6 +183,8 @@ public final class SoundProcessingProfilesTest {
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_CP20_UPMIX % 100000);
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_CP20_SURROUND % 100000);
         call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_CP51_SURROUND % 100000);
+        call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_CP51_CM % 100000);
+        call(bank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_CP512_CM % 100000);
 
         surroundModel = (ChoiceModel) field(SoundControlUi.class, "surroundModel").get(null);
         surroundLevelModel = (RangeModel) field(SoundControlUi.class, "surroundLevelModel").get(null);
@@ -293,17 +300,54 @@ public final class SoundProcessingProfilesTest {
         check(SoundProcessingProfiles.getActiveProfile() == SoundProcessingProfiles.PROFILE_GENERAL,
             "connected CarPlay without audio focus stays General");
 
-        /* Default unset CarPlay 5.1.2 height is Medium (+3 dB, compensating iOS -3 dB fold). */
-        check(SoundProcessingProfiles.getCp512Height() == SoundProcessingProfiles.HEIGHT_MED,
-            "default unset CarPlay 5.1.2 height must be HEIGHT_MED, got " + SoundProcessingProfiles.getCp512Height());
+        /* CarPlay 5.1.2 amplifier height trim is locked to HEIGHT_LOW (0 dB unity). */
+        check(SoundProcessingProfiles.getCp512Height() == SoundProcessingProfiles.HEIGHT_LOW,
+            "CarPlay 5.1.2 height must be locked to HEIGHT_LOW, got " + SoundProcessingProfiles.getCp512Height());
+        check(SoundProcessingProfiles.getCp512HeightBassMgmt() == 1,
+            "default CarPlay 5.1.2 Height bass management must be On(1)");
 
+        check(SoundProcessingProfiles.getCentreManagement(false) == 1 &&
+              SoundProcessingProfiles.getCentreManagement(true) == 1, "Centre management defaults on");
+        SoundProcessingProfiles.setCentreManagement(false, 0);
+        check(store.get(1045) == 1, "5.1 Off stored separately");
+        SoundProcessingProfiles.setCentreManagement(true, 1);
+        check(store.get(1046) == 2, "5.1.2 On stored separately");
         /* Configure per-profile targets. */
         SoundProcessingProfiles.setCp20Surround(4);
         SoundProcessingProfiles.setCp20Height(SoundProcessingProfiles.HEIGHT_LOW);
         SoundProcessingProfiles.setCp51Surround(2);
         SoundProcessingProfiles.setCp51Height(SoundProcessingProfiles.HEIGHT_MED);
-        SoundProcessingProfiles.setCp512Height(SoundProcessingProfiles.HEIGHT_HIGH);
+        SoundProcessingProfiles.setCp512Height(SoundProcessingProfiles.HEIGHT_HIGH); /* no-op: stays HEIGHT_LOW */
+        SoundProcessingProfiles.setCp20Centre(SoundProcessingProfiles.TRIM_PLUS_3);
+        SoundProcessingProfiles.setCp20Rear(SoundProcessingProfiles.TRIM_MINUS_3);
+        SoundProcessingProfiles.setCp51Centre(SoundProcessingProfiles.TRIM_MINUS_3);
+        SoundProcessingProfiles.setCp51Rear(SoundProcessingProfiles.TRIM_PLUS_3);
+        SoundProcessingProfiles.setCp512HeightBassMgmt(0);
+        SoundProcessingProfiles.setCp512Centre(SoundProcessingProfiles.TRIM_PLUS_3);
+        SoundProcessingProfiles.setCp512Rear(SoundProcessingProfiles.TRIM_MINUS_3);
         drain();
+        {
+            byte[][] sticky = (byte[][]) field(CarplayBus.class, "stickyOutbound").get(CarplayBus.getInstance());
+            byte[] cfg = sticky[CarplayBus.CMD_AUDIO_CFG];
+            check(cfg != null && cfg.length == 11, "CMD_AUDIO_CFG must be 11 bytes");
+            check(cfg[0] == 1 && cfg[1] == 1 && cfg[2] == 0, "CMD_AUDIO_CFG h20=1 h51=1 hbm512=0");
+            check(cfg[3] == 3 && cfg[4] == -3, "CMD_AUDIO_CFG 2.0 trims +3/-3 dB");
+            check(cfg[5] == -3 && cfg[6] == 3, "CMD_AUDIO_CFG 5.1 trims -3/+3 dB");
+            check(cfg[7] == 3 && cfg[8] == -3, "CMD_AUDIO_CFG 5.1.2 trims +3/-3 dB");
+            check(cfg[9] == 0 && cfg[10] == 1, "independent centre feeds in sticky config");
+            ChoiceModel cm51 = (ChoiceModel) field(SoundControlUi.class, "cp51CmModel").get(null);
+            ChoiceModel cm512 = (ChoiceModel) field(SoundControlUi.class, "cp512CmModel").get(null);
+            cm512.itemSelected(0, 0);
+            cm51.itemSelected(1, 0);
+            drain();
+            cfg = sticky[CarplayBus.CMD_AUDIO_CFG];
+            check(cfg[9] == 1 && cfg[10] == 0, "both Centre management menu listeners");
+            cm51.itemSelected(0, 0);
+            cm512.itemSelected(1, 0);
+            drain();
+            cfg = sticky[CarplayBus.CMD_AUDIO_CFG];
+            check(cfg[9] == 0 && cfg[10] == 1, "Centre management switches restore independently");
+        }
         clearSent();
 
         /* Switch audio focus to CarPlay -> enters CarPlay 2.0 (UpMix=Normal -> Surround forced to 0, 3D=Low(1)). */
@@ -345,7 +389,14 @@ public final class SoundProcessingProfilesTest {
         drain();
         check(SoundProcessingProfiles.getActiveProfile() == SoundProcessingProfiles.PROFILE_CP_5_1_2, "active CarPlay 5.1.2");
         check(sentSurroundOnOff.isEmpty(), "ZERO SurroundOnOff toggle 5.1 -> 5.1.2");
-        check(ampSurroundLevel == 0 && ampThreeD == SoundProcessingProfiles.HEIGHT_HIGH, "5.1.2 forces surr=0 & height=High");
+        check(ampSurroundLevel == 0 && ampThreeD == SoundProcessingProfiles.HEIGHT_LOW, "5.1.2 forces surr=0 & height=Low(0 dB)");
+
+        /* Buffered teardown followed by a voice note has no music format. */
+        SoundProcessingProfiles.onHookAudioFormat(SoundProcessingProfiles.FMT_NONE);
+        drain();
+        check(SoundProcessingProfiles.getActiveHookFormat() == SoundProcessingProfiles.FMT_NONE &&
+                SoundProcessingProfiles.getActiveProfile() == SoundProcessingProfiles.PROFILE_CP_5_1_2,
+                "interruption hides format badge and keeps last music profile");
 
         SoundProcessingProfiles.onHookAudioFormat(SoundProcessingProfiles.FMT_2_0);
         drain();
@@ -376,7 +427,7 @@ public final class SoundProcessingProfilesTest {
             "entering CarPlay from General=Off turns DSP On once");
         check(CarPlaySettingsUi.storedSoundProcessing() == 0,
             "entering CarPlay MUST NOT overwrite General's stored DSP=Off!");
-        check(ampThreeD == SoundProcessingProfiles.HEIGHT_HIGH, "5.1.2 Height applied after DSP On");
+        check(ampThreeD == SoundProcessingProfiles.HEIGHT_LOW, "5.1.2 Height locked at Low(0 dB) after DSP On");
 
         clearSent();
         SoundProcessingProfiles.onCarPlayConnected(false);
@@ -432,23 +483,47 @@ public final class SoundProcessingProfilesTest {
         check(titleLbl.getTextIds()[0] == SoundControlUi.TEXT_SURROUND_LABEL, "root title = Sound processing");
         check(crumbLbl.getTextIds()[0] == 1000502, "root breadcrumb preserves stock localized Sound effects title");
 
-        /* Open CarPlay 2.0 page: Height effect enabled when UpMix=Normal, Surround disabled. */
+        /* Open CarPlay 2.0 page: Height effect, Centre, Rear enabled when UpMix=Normal, Surround disabled. */
         call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(3), Integer.valueOf(1009921));
-        check(menu.getChildrenSize() == 3, "CarPlay 2.0 has 3 rows (UpMix, Surround, Height effect)");
+        check(menu.getChildrenSize() == 5, "CarPlay 2.0 has 5 rows (UpMix, Surround, Height effect, Centre, Rear), got " + menu.getChildrenSize());
         MenuItemController cp20Surr = (MenuItemController) menu.getChild(1);
         MenuItemController cp20Ht = (MenuItemController) menu.getChild(2);
+        MenuItemController cp20C = (MenuItemController) menu.getChild(3);
+        MenuItemController cp20R = (MenuItemController) menu.getChild(4);
         check(!cp20Surr.isEnabled(), "CarPlay 2.0 Surround disabled while UpMix=Normal");
         check(cp20Ht.isEnabled(), "CarPlay 2.0 Height effect enabled while UpMix=Normal");
+        check(cp20C.isEnabled() && cp20R.isEnabled(), "CarPlay 2.0 Centre & Rear enabled while UpMix=Normal");
         check("Height effect".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cp20Ht.getLabelId()))),
             "5.1.2 CarPlay 2.0 height label must be Height effect");
+        check("0 dB".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cp20Ht.getTextIds()[1]))),
+            "5.1.2 Height effect choices must use honest dB labels (Off / 0 dB / +3 dB / +6 dB)");
 
-        /* Flip UpMix -> Off: Surround enables, Height effect disables on external_512. */
+        /* Open CarPlay 5.1 and 5.1.2 pages to verify rows. */
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(4), Integer.valueOf(1009922));
+        check(menu.getChildrenSize() == 5, "5.1 with patched amplifier has five controls");
+        MenuItemController cm51 = (MenuItemController) menu.getChild(2);
+        check(cm51.getType() == MenuItemController.TYPE_CHECKBOX, "5.1 centre management checkbox");
+        check("Centre management".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cm51.getLabelId()))),
+            "5.1 centre management label");
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(5), Integer.valueOf(1009923));
+        check(menu.getChildrenSize() == 4, "5.1.2 has four controls");
+        MenuItemController cm512 = (MenuItemController) menu.getChild(1);
+        check(cm512.getType() == MenuItemController.TYPE_CHECKBOX &&
+              cm512.getLabelId() == cm51.getLabelId(), "5.1.2 centre management checkbox");
+        MenuItemController cp512Hbm = (MenuItemController) menu.getChild(0);
+        check(cp512Hbm.getType() == MenuItemController.TYPE_CHECKBOX, "5.1.2 HBM must be checkbox");
+        check("Height bass management".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cp512Hbm.getLabelId()))),
+            "5.1.2 row 0 must be Height bass management");
+
+        /* Return to CarPlay 2.0 and flip UpMix -> Off: Surround enables, Height effect + Centre + Rear disable. */
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(3), Integer.valueOf(1009921));
         CarPlaySettingsUi.select(CarPlaySettingsUi.LEVEL_OFF);
         drain();
         check(cp20Surr.isEnabled(), "CarPlay 2.0 Surround enabled when UpMix=Off");
         check(cp20Surr.getType() == MenuItemController.TYPE_ROTARY, "CarPlay 2.0 Surround row must be native TYPE_ROTARY");
         check(cp20Surr.getModel() instanceof RangeModel, "CarPlay 2.0 Surround row must bind RangeModel");
         check(!cp20Ht.isEnabled(), "5.1.2 CarPlay 2.0 Height effect disabled when UpMix=Off");
+        check(!cp20C.isEnabled() && !cp20R.isEnabled(), "CarPlay 2.0 Centre & Rear disabled when UpMix=Off");
 
         /* Open native Surround Level rotary dial from CarPlay 2.0, turn wheel +2, then press OK (17) to return. */
         ContainerController rotaryOverlay = (ContainerController) field(nav.getClass(), "rotaryOverlay").get(nav);
@@ -498,6 +573,14 @@ public final class SoundProcessingProfilesTest {
         check("3D effect".equals(call(toneFactory, "getText", new Class[]{ int.class }, Integer.valueOf(cp20ThreeD.getLabelId()))),
             "5.1 CarPlay 2.0 height label must be 3D effect");
         check(cp20ThreeD.isEnabled(), "5.1 CarPlay 2.0 3D effect stays enabled even when UpMix=Off");
+        call(nav, "openProfilePage", new Class[]{ int.class, int.class }, Integer.valueOf(4), Integer.valueOf(1009922));
+        check(menu.getChildrenSize() == 4, "stock 5.1 already derives centre, no extra checkbox");
+
+        /* Reload at the end, since loadFromStorage also discards unsaved General defaults. */
+        field(SoundProcessingProfiles.class, "cp51CentreMgmt").setInt(null, 1);
+        SoundProcessingProfiles.loadFromStorage();
+        check(SoundProcessingProfiles.getCentreManagement(false) == 0 &&
+              SoundProcessingProfiles.getCentreManagement(true) == 1, "Centre management restored");
 
         /* Reset static amp512 override. */
         CarPlaySettingsUi.resetAmp512ForTest();
@@ -1067,6 +1150,152 @@ public final class SoundProcessingProfilesTest {
         drain();
         check(!sentThreeD.isEmpty() && sentThreeD.get(sentThreeD.size() - 1).intValue() == SoundProcessingProfiles.HEIGHT_LOW,
             "L19: Bose enabling General DSP with ThreeD=0 must activate ThreeD=1, got " + sentThreeD);
+
+        /* Sound -> CarPlay settings -> Back skips cMMAIN via HK_RETURN (1741) once; normal CM entry does not. */
+        {
+            Object cmFactory = CarPlaySettingsUi.newFactory(framework);
+            ScreenWidgetEVO aboutScreen = new ScreenWidgetEVO(2500140);
+            ContainerController aboutMain = new ContainerController();
+            aboutMain.add(new MenuController());
+            aboutScreen.add(aboutMain, 1);
+            call(cmFactory, "installAboutToneReturnSentinel", new Class[]{ Screen.class }, aboutScreen);
+            AbstractWidget aboutSentinel = aboutMain.getChild(aboutMain.getChildrenSize() - 1);
+
+            ScreenWidgetEVO cmMainScreen = new ScreenWidgetEVO(2500005);
+            ContainerController cmMainArea = new ContainerController();
+            cmMainScreen.add(cmMainArea, 1);
+            call(cmFactory, "installCmMainToneReturnSentinel", new Class[]{ Screen.class, int.class }, cmMainScreen, 0);
+            AbstractWidget cmSentinel = cmMainArea.getChild(cmMainArea.getChildrenSize() - 1);
+
+            firedSmEvents.clear();
+            CarPlaySettingsUi.markEnteredFromTone();
+            aboutSentinel.connected(null);
+            aboutSentinel.disconnecting();
+            cmSentinel.connected(null);
+            drain();
+            check(firedSmEvents.size() == 1 && firedSmEvents.get(0).intValue() == 1741,
+                "Back from Sound->CarPlay settings must fire HK_RETURN (1741) once to skip cMMAIN, got " + firedSmEvents);
+
+            /* Second entry from Connection Manager (without markEnteredFromTone) must NOT fire HK_RETURN. */
+            firedSmEvents.clear();
+            aboutSentinel.connected(null);
+            aboutSentinel.disconnecting();
+            cmSentinel.connected(null);
+            drain();
+            check(firedSmEvents.isEmpty(),
+                "Normal CM->CarPlay settings->Back must stay on cMMAIN, got " + firedSmEvents);
+        }
+
+        /* Cancelled reconcileTimer must be replaced cleanly on next follow-up reconcile. */
+        {
+            java.lang.reflect.Field fLock = SoundProcessingProfiles.class.getDeclaredField("LOCK");
+            fLock.setAccessible(true);
+            java.lang.reflect.Field fTimer = SoundProcessingProfiles.class.getDeclaredField("reconcileTimer");
+            fTimer.setAccessible(true);
+            java.lang.reflect.Field fTask = SoundProcessingProfiles.class.getDeclaredField("pendingReconcileTask");
+            fTask.setAccessible(true);
+            java.lang.reflect.Method mSched = SoundProcessingProfiles.class.getDeclaredMethod("scheduleFollowUpReconcileLocked");
+            mSched.setAccessible(true);
+            java.util.Timer dead = new java.util.Timer(true);
+            dead.cancel();
+            try {
+                synchronized (fLock.get(null)) {
+                    java.util.Timer prev = (java.util.Timer) fTimer.get(null);
+                    if (prev != null) prev.cancel();
+                    fTimer.set(null, dead);
+                    mSched.invoke(null);
+                    check(fTimer.get(null) != dead && fTimer.get(null) != null,
+                        "cancelled reconcileTimer must be replaced");
+                    check(fTask.get(null) != null,
+                        "scheduleFollowUpReconcileLocked must recover after cancelled timer");
+                }
+            } finally {
+                synchronized (fLock.get(null)) {
+                    java.util.Timer live = (java.util.Timer) fTimer.get(null);
+                    if (live != null) live.cancel();
+                    fTimer.set(null, null);
+                    fTask.set(null, null);
+                }
+            }
+        }
+
+        /* CarPlay-before-General telemetry must NOT poison unset General 3D/Surround on return to Radio/Media. */
+        {
+            SoundProcessingProfiles.resetForTest();
+            store.clear();
+            SoundProcessingProfiles.setFramework(framework);
+            SoundControlUi.updateAmplifier(4);
+            CarPlaySettingsUi.setAmp512ForTest(false);
+            CarPlaySettingsUi.selectSpatial(CarPlaySettingsUi.SPATIAL_ON);
+            drain();
+            clearSent();
+
+            /* CarPlay connects & takes focus BEFORE any General amp telemetry arrives:
+             * stock 5.1 CarPlay 2.0 forces Surround=min(0) and 3D=Off(0). */
+            SoundProcessingProfiles.onCarPlayConnected(true);
+            SoundProcessingProfiles.onAudioFocusSourceChanged(true);
+            SoundProcessingProfiles.onHookAudioFormat(SoundProcessingProfiles.FMT_2_0);
+            drain();
+            check(ampThreeD == SoundProcessingProfiles.HEIGHT_OFF,
+                "poison setup: stock 5.1 CarPlay 2.0 set amp 3D=0");
+
+            /* Return to Radio (General): must NOT re-send 3D=0 or capture CarPlay's 0 into generalThreeD. */
+            clearSent();
+            SoundProcessingProfiles.onAudioFocusSourceChanged(false);
+            drain();
+            check(sentThreeD.isEmpty(),
+                "returning to General with unset generalThreeD must not actively force CarPlay's 3D=0, got " + sentThreeD);
+            int rawGen3d = ((Integer) field(SoundProcessingProfiles.class, "generalThreeD").get(null)).intValue();
+            int unset = ((Integer) field(SoundProcessingProfiles.class, "UNSET").get(null)).intValue();
+            check(rawGen3d == unset,
+                "CarPlay's 3D=0 must not be captured into generalThreeD, got " + rawGen3d);
+            /* Delayed echo of 0 arriving on General must also not capture generalThreeD. */
+            threeDModel.setValue(0);
+            drain();
+            rawGen3d = ((Integer) field(SoundProcessingProfiles.class, "generalThreeD").get(null)).intValue();
+            check(rawGen3d == unset,
+                "delayed 3D=0 echo after CarPlay must not poison generalThreeD, got " + rawGen3d);
+        }
+
+        /* Late threeDModel creation: if 5.1.2 profile activates before ThreeDMode creates MODEL_THREE_D,
+         * creating the model + attaching its ChoiceListener must still deliver 3D=HEIGHT_LOW asynchronously. */
+        {
+            SoundProcessingProfiles.resetForTest();
+            store.clear();
+            SoundProcessingProfiles.setFramework(framework);
+            SoundControlUi.updateAmplifier(4);
+            CarPlaySettingsUi.setAmp512ForTest(true);
+            CarPlaySettingsUi.selectSpatial(CarPlaySettingsUi.SPATIAL_ON);
+            ChoiceModel savedTd = threeDModel;
+            field(SoundControlUi.class, "threeDModel").set(null, null);
+            try {
+                clearSent();
+                SoundProcessingProfiles.onCarPlayConnected(true);
+                SoundProcessingProfiles.onAudioFocusSourceChanged(true);
+                SoundProcessingProfiles.onHookAudioFormat(SoundProcessingProfiles.FMT_5_1_2);
+                drain();
+                check(sentThreeD.isEmpty(), "late threeDModel setup: skipped while threeDModel is null");
+
+                /* Stock ThreeDMode constructor creates MODEL_THREE_D, then calls setChoiceListener before drain(). */
+                Object lateBank = SoundControlUi.newBank();
+                call(lateBank, "createModel", new Class[]{ int.class }, SoundControlUi.MODEL_THREE_D % 100000);
+                ChoiceModel lateTd = (ChoiceModel) field(SoundControlUi.class, "threeDModel").get(null);
+                lateTd.setChoiceListener(proxy(ChoiceListener.class, (o, m, a) -> {
+                    if (m.getName().equals("itemSelected")) {
+                        int v = ((Integer) a[1]).intValue();
+                        sentThreeD.add(Integer.valueOf(v));
+                        ampThreeD = v;
+                        lateTd.setValue(v);
+                    }
+                    return null;
+                }));
+                drain();
+                check(sentThreeD.size() == 1 && sentThreeD.get(0).intValue() == SoundProcessingProfiles.HEIGHT_LOW,
+                    "late threeDModel creation must deliver 5.1.2 HEIGHT_LOW(1) asynchronously, got " + sentThreeD);
+            } finally {
+                field(SoundControlUi.class, "threeDModel").set(null, savedTd);
+            }
+        }
 
         CarPlaySettingsUi.resetAmp512ForTest();
         SoundProcessingProfiles.resetForTest();

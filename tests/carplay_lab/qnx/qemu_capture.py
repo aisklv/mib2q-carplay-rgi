@@ -30,10 +30,10 @@ CARPLAY = TOOLS / "qnx-carplay-emu/carplay"
 SDP = TOOLS / "qnx-65-sdp-docker"
 _MAC_QEMU = TOOLS / "qemu-src/build/qemu-system-arm"
 _MHI2Q_QEMU = REPO / "build/mhi2q-lab/engine/qemu-9.1.0/build/qemu-system-arm"
-QEMU = _MAC_QEMU if _MAC_QEMU.exists() else _MHI2Q_QEMU
+QEMU = Path(os.environ.get("MHI2Q_QEMU_ARM", str(_MAC_QEMU if _MAC_QEMU.is_file() else _MHI2Q_QEMU)))
 OUT = REPO / "wireless/receiver_bridge/out"
-IMAGE = f"qnx65-armv7-toolchain:{os.environ.get('QNX_TOOLCHAIN_VARIANT', '8.5')}"
-RUST_IMAGE = os.environ.get("QNX_RUST_IMAGE", "qnx65-armv7-toolchain:8.5-rust")
+IMAGE = f"qnx65-armv7-toolchain:{os.environ.get('QNX_TOOLCHAIN_VARIANT', 'latest')}"
+RUST_IMAGE = os.environ.get("QNX_RUST_IMAGE", "qnx65-armv7-toolchain:rust")
 
 
 def run(*args: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1008,7 +1008,16 @@ def main() -> None:
         if options.wireless_lifecycle_qemu:
             # The real wrapper has two preload entries. Keep capture/bridge
             # interposers in its second entry, with mesh stubs as dependencies.
-            compiler += ['-Wl,--no-as-needed', '-L/work/extracted/proc/boot',
+            # mkifs strips ELF section headers (e_shnum=0) from the extracted
+            # libdioprobe.so, which binutils ld-2.47 rejects at link time; emit
+            # a link-only SONAME stub while keeping the real binary in the IFS.
+            stub_dir = work / "dioprobe-link"
+            stub_dir.mkdir(exist_ok=True)
+            (stub_dir / "stub.c").write_text("void __mhi2q_dioprobe_noop(void) {}\n")
+            docker(work, "arm-unknown-nto-qnx6.5.0eabi-gcc", "-shared", "-fPIC",
+                   "-Wl,-soname,libdioprobe.so", "-o", "/work/dioprobe-link/libdioprobe.so",
+                   "/work/dioprobe-link/stub.c")
+            compiler += ['-Wl,--no-as-needed', '-L/work/dioprobe-link',
                          '-Wl,-rpath,/mnt/pairing/bin', '-l:libdioprobe.so']
         if options.start_experiment:
             compiler.append("-lsocket")

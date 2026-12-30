@@ -57,7 +57,7 @@ def make_db(
             db.execute('INSERT INTO "persistence-data" VALUES (59, 2, 2, ?)', (pack_type2(text),))
 
 
-def make_uaputl_cfg(path: Path, ssid: str, password: str, channel: int, bad_psk: bool = False) -> None:
+def make_uaputl_cfg(path: Path, ssid: str, password: str, channel: int | str, bad_psk: bool = False) -> None:
     psk = hashlib.pbkdf2_hmac("sha1", password.encode(), ssid.encode(), 4096, 32).hex()
     if bad_psk:
         psk = "0" * 64
@@ -205,12 +205,33 @@ def main() -> None:
             "CP_DEVICE_ID": "2C:DC:AD:56:64:3E",
         }
 
-        # 3. Refresh AP password while preserving user-pinned PAIR/MODEL/MONITOR
+        # MHI2_TW_AU276_P0901 writes Channel=11,4. Only the first field is the channel.
+        for value, expected in (
+            ("11,4", "11"), ("6,2", "6"), (6, "6"), ("11,", "11"),
+            ("1,2", "1"), ("13,4", "13"),
+        ):
+            make_uaputl_cfg(cfg, ssid, secret, value)
+            original_cfg = cfg.read_bytes()
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            assert res.returncode == 0, (value, res.returncode, res.stderr)
+            assert read_sh_vars(out_env, ["CP_CHANNEL"])["CP_CHANNEL"] == expected, value
+            assert cfg.read_bytes() == original_cfg, value
+
+        original = out_env.read_bytes()
+        for value in ("0,4", "14,4", ",4", "6x"):
+            make_uaputl_cfg(cfg, ssid, secret, value)
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            assert res.returncode == 75, (value, res.returncode, res.stderr)
+            assert out_env.read_bytes() == original, value
+
+        # 3. Refresh AP password while preserving user-pinned PAIR/MODEL/MONITOR/VEHICLE_DISPLAY_NAME
         out_env.write_text(
             "export CP_MODEL='CustomMHI2Q'\n"
             "export CP_PAIRING_ID='pin-123'\n"
             "export CP_IE_MONITOR_SECONDS='15'\n"
             "export CP_IE_INDEX='3'\n"
+            "export CP_VEHICLE_DISPLAY_NAME='Audi RS5'\n"
+            "export IAP2_MAPS_DISPLAY_NAME='Audi RS5 Nav'\n"
         )
         new_secret = "NewStrongPass2026"
         make_db(db, new_secret, "10.173.189.1", "2c:dc:ad:56:64:3e")
@@ -223,6 +244,7 @@ def main() -> None:
         got = read_sh_vars(out_env, [
             "CP_SSID", "CP_PASSPHRASE", "CP_CHANNEL",
             "CP_MODEL", "CP_PAIRING_ID", "CP_IE_MONITOR_SECONDS", "CP_IE_INDEX",
+            "CP_VEHICLE_DISPLAY_NAME", "IAP2_MAPS_DISPLAY_NAME",
         ])
         assert got["CP_SSID"] == "Audi_MMI_NEW"
         assert got["CP_PASSPHRASE"] == new_secret
@@ -231,6 +253,8 @@ def main() -> None:
         assert got["CP_PAIRING_ID"] == "pin-123"
         assert got["CP_IE_MONITOR_SECONDS"] == "15"
         assert got["CP_IE_INDEX"] == "3"
+        assert got["CP_VEHICLE_DISPLAY_NAME"] == "Audi RS5"
+        assert got["IAP2_MAPS_DISPLAY_NAME"] == "Audi RS5 Nav"
 
         # 4. PBKDF2 mismatch fails closed
         make_uaputl_cfg(cfg, "Audi_MMI_NEW", new_secret, 6, bad_psk=True)
@@ -405,15 +429,45 @@ def main() -> None:
             conman_json={"Role": 1, "WLANActive": True, "WLANAP": {"Active": True, "Key0": conman_secret}},
         )
         cfg.unlink(missing_ok=True)
+        # A saved channel change makes the previous boot's cache unsuitable.
+        pending_channel = rt_dir / "wifi_channel_pending"
+        pending_channel.touch()
+        r_pending = subprocess.run(["/bin/sh", str(si_rt)], env=rt_env, capture_output=True, text=True)
+        assert r_pending.returncode == 75 and not rt_flag.exists(), r_pending
+        assert pending_channel.exists()
+        pending_channel.unlink()
         r_wait = subprocess.run(["/bin/sh", str(si_rt)], env=rt_env, capture_output=True, text=True)
         assert r_wait.returncode == 0, r_wait
         assert rt_flag.exists(), "wireless_runtime should start from cached env while uaputl.cfg is pending"
-        make_uaputl_cfg(cfg, "Audi_MMI_Q7", conman_secret, 11)
+        make_uaputl_cfg(cfg, "Audi_MMI_Q7", conman_secret, "11,4")
         for _ in range(30):
             if conman_secret in cached_env.read_text():
                 break
             time.sleep(0.2)
-        assert read_sh_vars(cached_env, ["CP_PASSPHRASE"])["CP_PASSPHRASE"] == conman_secret
+        refreshed = read_sh_vars(cached_env, ["CP_PASSPHRASE", "CP_CHANNEL"])
+        assert refreshed["CP_PASSPHRASE"] == conman_secret
+        assert refreshed["CP_CHANNEL"] == "11"
+
+        # A respawn before the install reboot still sees the old live channel.
+        # Keep the cache blocked for the next boot until the new AP comes up.
+        pending_channel.write_text("1\n")
+        (hooks / "wireless_runtime").write_text(
+            '#!/bin/sh\necho "$CP_CHANNEL ${CP_WIFI_TX_POWER:-unset}" > "' + str(rt_flag) + '"\n'
+        )
+        def boot_with_ap(expected, **overrides):
+            boot_env = rt_env.copy()
+            boot_env.pop("CP_WIFI_TX_POWER", None)
+            boot_env.update(overrides)
+            rt_flag.unlink(missing_ok=True)
+            r_boot = subprocess.run(["/bin/sh", str(si_rt)], env=boot_env, capture_output=True, text=True)
+            assert r_boot.returncode == 0 and rt_flag.read_text().strip() == expected, r_boot
+
+        boot_with_ap("11 15")
+        assert pending_channel.exists(), "pre-reboot respawn cleared the pending channel"
+        make_uaputl_cfg(cfg, "Audi_MMI_Q7", conman_secret, 1)
+        boot_with_ap("1 15")
+        assert not pending_channel.exists()
+        boot_with_ap("1 off", CP_WIFI_TX_POWER="off")
 
         # 12. Cached CP_PASSPHRASE in existing .env matches live uaputl PSK when persistence.sqlite
         # has stale/unflushed or missing passphrases; stale cached CP_PASSPHRASE still fails closed (78).
@@ -486,6 +540,11 @@ def main() -> None:
         assert "wireless_autoconf: wrote " in r_first.stderr, r_first.stderr
         r_second = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
         assert "wireless_autoconf: unchanged " in r_second.stderr, r_second.stderr
+        # The same content with a loose mode is written again, back to 0600.
+        out_env.chmod(0o644)
+        r_loose = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+        assert "wireless_autoconf: wrote " in r_loose.stderr, r_loose.stderr
+        assert out_env.stat().st_mode & 0o777 == 0o600
 
         # 17. wireless_runtime --check-lock detects an active lock and wireless_si_runtime.sh
         # backs off cleanly before running wireless_autoconf.

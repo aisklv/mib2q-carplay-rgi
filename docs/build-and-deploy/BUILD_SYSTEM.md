@@ -11,19 +11,22 @@ Everything cross-compiles inside one Docker image family, `qnx65-armv7-toolchain
 ```bash
 git clone https://github.com/luka-dev/qnx65-armv7-toolchain
 cd qnx65-armv7-toolchain
-./host-scripts/qnx-run.sh build        # :8.5-full, also tagged :latest
-./host-scripts/qnx-run.sh build 4.9    # :4.9, only for QNX_TOOLCHAIN_VARIANT=4.9
+./host-scripts/qnx-run.sh build        # :latest (GCC 15.3.0 + binutils 2.47 + Go 1.27.5 + Rust nightly)
+./host-scripts/qnx-run.sh build 15     # :15, GCC 15.3.0 C/C++ only
+./host-scripts/qnx-run.sh build rust   # :rust, GCC 15.3.0 + Rust nightly
+./host-scripts/qnx-run.sh build 8.5    # :8.5, GCC 8.5.0 compat (only for QNX_TOOLCHAIN_VARIANT=8.5)
 ```
 
 The tag picks the compiler:
 
 | Tag | Compiler | Used by |
 |---|---|---|
-| `latest` | GCC 8.5.0 (`:latest` is the `8.5-full` image) | fallback for the hook and renderers |
-| `8.5` | GCC 8.5.0 + gas 2.38 | preferred local image for the hook and renderers |
-| `4.9` | GCC 4.9.4 + stock gas 2.19 | the hook, as the legacy baseline |
+| `latest` | GCC 15.3.0 + binutils 2.47 + Go 1.27.5 + Rust nightly | preferred default for the hook, renderers, wireless C tools, and Rust fallback |
+| `15` | GCC 15.3.0 + binutils 2.47 (C/C++ only) | fallback for the hook and renderers when `:latest` is not installed |
+| `rust` | GCC 15.3.0 + binutils 2.47 + Rust nightly (`libc-0.2.191`) | preferred default for the Rust wireless daemon (`QNX_RUST_IMAGE`) |
+| `8.5` | GCC 8.5.0 + binutils 2.47 | compat fallback (`QNX_TOOLCHAIN_VARIANT=8.5`) |
 
-The hook and renderers honor `QNX_TOOLCHAIN_VARIANT`. When it is unset, both prefer an installed `:8.5` image and fall back to `:latest`. The hook accepts `8.5`, `4.9` and `latest`. The wireless Rust daemon uses `QNX_RUST_IMAGE`, which defaults to `qnx65-armv7-toolchain:8.5-rust`. [Toolchain resolver](../../scripts/qnx_toolchain.sh)
+The hook and renderers honor `QNX_TOOLCHAIN_VARIANT`. When it is unset, both prefer an installed `:latest` image and fall back to `:15`, then `:8.5`. The hook accepts `latest`, `15`, `8.5` and legacy `4.9`. The wireless Rust daemon uses `QNX_RUST_IMAGE`, which prefers `qnx65-armv7-toolchain:rust` and falls back to `qnx65-armv7-toolchain:latest`. [Toolchain resolver](../../scripts/qnx_toolchain.sh)
 
 The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) export their API **only on the unit**, because the generic SDP does not have them. The renderer build therefore generates **import stubs**: the right symbol names with empty bodies, under the right SONAME, so the link resolves. It also links with `--allow-shlib-undefined`, which leaves each BSP library's own dependencies to be resolved on the unit at runtime.
 
@@ -56,7 +59,7 @@ Installer tests run against real firmware. `scripts/unpack_firmware.sh <update.7
 | `Makefile` | — | — | Convenience entrypoint (`make build`, `make pack`, `make hook`, `make java`, `make renderers`, `make wireless`, `make test`, `make test-fast`). |
 | `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
 | `scripts/build_wireless.sh` | Wireless components and the shared hook | Wireless daemon, SI adapter, launcher, helpers and unified hook under their respective build directories | The unified hook and APAC library are written to `build/wireless/`. |
-| `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio hook build (`HOOK_WIRELESS=1` by default; `scripts/build_hook_wireless.sh` is an alias). Set `HOOK_WIRELESS=0` for a wired-only dev build in `build/unprotected/`. |
+| `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio + APAC hook build (always compiles the full feature set; wireless paths stay inert unless `CARPLAY_DIO_OWNER_MODE=wireless`). |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |
 | `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
@@ -83,7 +86,7 @@ flowchart TB
 
   subgraph verify_stage [ABI-safety verify]
     hook_checks["hook asserts 1 to 6"]
-    apac_checks["APAC asserts if HOOK_AUDIO=1"]
+    apac_checks["APAC asserts"]
     markers["trace marker strings"]
   end
 
@@ -118,11 +121,11 @@ Each assert is there because breaking it makes the `.so` crash or fail to load o
 | No undefined `_Znw` / `_Zna` / `_ZdlPv` / `_ZdaPv` / `__cxa_guard` / `_ZSt` / `_ZNSt` | Nothing from the C++ runtime or STL, and no static-init guards. |
 | No `libstdc++` in `DT_NEEDED` | The unit's image does not carry it. |
 | No `libcarplay_apac` in `DT_NEEDED` | The codec must stay `dlopen`-only, never a hard dependency. |
-| QSA bridge exports: exactly 5 with audio, 0 without | `snd_pcm_{open_name,plugin_params,plugin_setup,plugin_write,close}` must match `HOOK_AUDIO`. |
+| QSA bridge exports: exactly 5 | `snd_pcm_{open_name,plugin_params,plugin_setup,plugin_write,close}` must all be exported. |
 | HID exports | Normal builds export `HIDDevicePostReport` for multitouch. State-trace builds also export `HIDRemotePlaybackFillReport`. |
-| Exact export allowlist | The verifier filters the [export map](../../hook/carplay_hook.exports.map) for the selected audio, wireless and trace flags, then compares it with the symbols defined in the built library. A missing or extra export fails the build. |
+| Exact export allowlist | The verifier compares the [export map](../../hook/carplay_hook.exports.map) (minus `HIDRemotePlaybackFillReport` on non-trace builds) with the symbols defined in the built library. A missing or extra export fails the build. |
 | `.init_array` size `000004` and no `*_module_(init\|fini)` | Only the compiler's own entry is allowed. Eager module constructors used to call `pthread_create` while the QNX loader lock was held, so cold start depended on scheduler timing and could deadlock. |
-| APAC: emutls, exceptions/RTTI, STL, `libstdc++` and `.init_array` checks repeated, plus exactly one `spa_apac_codec_get_api` export | Loading the codec with `dlopen` must not bring back the hazards removed from the hook. This is skipped for `HOOK_AUDIO=0`. |
+| APAC: emutls, exceptions/RTTI, STL, `libstdc++` and `.init_array` checks repeated, plus exactly one `spa_apac_codec_get_api` export | Loading the codec with `dlopen` must not bring back the hazards removed from the hook. |
 | Marker strings | `AUDIO_STATE_TRACE=1` must contain `IAP_NOW_PLAYING_START`, and `ALTSCREEN_PACE_TRACE=1` must contain `111 pace gen=`. |
 
 <details>
@@ -136,11 +139,10 @@ All of these are validated as `0`/`1` in `build_hook_common.sh:54-66`, except th
 
 | Flag | Default | Effect |
 |---|---|---|
-| `HOOK_AUDIO` | `1` | `0` removes the type-103 audio path at compile time (`-DHOOK_AUDIO=0`): the `hook/audio/*` sources and the QSA/AirPlay audio interposers are left out, and `libcarplay_apac.so` is not built. A codec left in the output directory by an earlier audio build is removed. `AUDIO_SPATIAL=0` only disables type 103 at runtime; `HOOK_AUDIO=0` takes it out of the binary. |
 | `AUDIO_STATE_TRACE` | `0` | `1` sets `-DENABLE_STATE_TRACE=1`, a compact lifecycle trace; like `ALTSCREEN_PACE_TRACE=1` it compiles the normal hook log out (`-DENABLE_LOGGING=0`). It adds the trace-only HID export and checks the trace markers after the build. |
 | `ALTSCREEN_PACE_TRACE` | `0` | `1` sets `-DENABLE_ALTSCREEN_PACE_TRACE=1`, a stream-111 pacing trace. The markers are checked after the build. |
 | `LOG_RGD_PACKET_RAW` | `0` | `1` sets `-DRGD_TRACE_RAW_FULL=1`, which logs raw RGD packets. Not with a trace build. |
-| `QNX_TOOLCHAIN_VARIANT` | Installed `8.5`, otherwise `latest` | Overrides the C toolchain tag. |
+| `QNX_TOOLCHAIN_VARIANT` | Installed `latest`, otherwise `15`, then `8.5` | Overrides the C toolchain tag (`latest`, `15`, `8.5`, legacy `4.9`). |
 
 <a id="logging-options"></a>
 
@@ -207,6 +209,10 @@ At runtime, `maneuver_render`'s EGL needs `GRAPHICS_ROOT=/proc/boot`. The genera
 Provenance: `scripts/build_hook.sh`, `scripts/build_hook_common.sh`, `scripts/build_java.sh`, `scripts/build_renderers.sh`, `scripts/apac_flags.sh`, `scripts/run_tests.sh`, [qnx65-armv7-toolchain README](https://github.com/luka-dev/qnx65-armv7-toolchain#readme).
 
 ## 🔍 Checking a build beyond the asserts
+
+Run `make build` before `make test-release`. The release checks require Bash, ksh or mksh, and the local unpacked P5087, P5092 and K1004 firmware trees. Set `CARPLAY_UNPACKED_ROOT` to their parent if they are outside `../../Tools/mhi2q-qemu/out/unpacked`. Each tree uses `qnx6/MMX2QC/app/10/default/app/`. P5087 also needs `qnx6/MMX2QC/efs-sys/10/default/system/`. The full installer suite can also read flat stock directories from `CARPLAY_ER_DIR` and `CARPLAY_CN_DIR`.
+
+For the MU1316 UI smoke test, pass `INSTALLER=build/install_<stamp>.zip` to `make test-release`. This checks boot, input and screen changes. Phone connection and audio playback still need separate testing. Run `scripts/test_qemu.sh` for the native QNX scenarios. Ordinary `make test` reports skipped firmware checks when local fixtures are unavailable.
 
 The asserts gate the hook `.so` only. The Java jar and the cross-process wire are checked by separate scripts, used by every production audit ([Production Audits](archive/PRODUCTION_AUDITS.md)):
 

@@ -16,9 +16,11 @@ static unsigned live_objects;
 static const char *fail_string;
 static const char *fail_number;
 static int fail_allocation_at, fault_hit, fail_append;
+static fake_cf_t fake_bool_true, fake_bool_false;
+static uint64_t test_night_seq;
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t test_cond = PTHREAD_COND_INITIALIZER;
-static int hold, entered, fail_view;
+static int hold, entered, fail_view, fail_show_ui;
 static struct {
     char type[48], url[128];
     int value, session;
@@ -67,14 +69,14 @@ static void *make_string(void *a, const char *text, unsigned encoding) {
     snprintf(p->text, sizeof(p->text), "%s", text);
     return p;
 }
-static void *make_dict(void *a, long n, const void *k, const void *v) {
+static void *make_dict(void *a, int n, const void *k, const void *v) {
     (void)a;
     (void)n;
     (void)k;
     (void)v;
     return make_object();
 }
-static void *make_array(void *a, long n, const void *cb) {
+static void *make_array(void *a, int n, const void *cb) {
     (void)a;
     (void)n;
     (void)cb;
@@ -135,8 +137,12 @@ static void dict_set(void *dict, const void *key, const void *value) {
         snprintf(d->uuid, sizeof(d->uuid), "%.*s", (int)sizeof(d->uuid) - 1, v->text);
     else if (!strcmp(k->text, "url"))
         snprintf(d->url, sizeof(d->url), "%.*s", (int)sizeof(d->url) - 1, v->text);
+    else if (!strcmp(k->text, "nightMode")) {
+        assert(cf_bool_true && cf_bool_false && (v == cf_bool_true || v == cf_bool_false));
+        d->value = (v == cf_bool_true) ? 1 : 0;
+    }
 }
-static int fake_getcstr(const void *cf, char *buf, long max, uint32_t enc) {
+static uint8_t fake_getcstr(const void *cf, char *buf, int max, uint32_t enc) {
     const fake_cf_t *f = cf;
     (void)enc;
     if (!f || !buf || max <= 0)
@@ -153,8 +159,11 @@ static int dict_integer(void *dict, const void *key, int64_t value) {
     if (!number)
         return -6728;
     if (!strcmp(k->text, "zoomDirection") || !strcmp(k->text, "viewAreaIndex") ||
-        !strcmp(k->text, "nightMode"))
+        !strcmp(k->text, "nightMode")) {
+        if (!strcmp(k->text, "nightMode"))
+            assert(!cf_bool_true || !cf_bool_false);
         d->value = value;
+    }
     release_object(number);
     return 0;
 }
@@ -192,7 +201,7 @@ static int send_command(void *session, void *command, void *completion, void *ct
     sent[n].session = s->session;
     sent[n].time = alt_timing_now_us();
     if (!strcmp(c->type, "changeMapZoomLevel") || !strcmp(c->type, "forceKeyFrame") ||
-        !strcmp(c->type, "showUI"))
+        !strcmp(c->type, "showUI") || !strcmp(c->type, "setNightMode"))
         assert(c->params && !strcmp(c->params->uuid, CLUSTER_DISPLAY_UUID));
     if (!strcmp(c->type, "hold")) {
         entered = 1;
@@ -201,9 +210,14 @@ static int send_command(void *session, void *command, void *completion, void *ct
             pthread_cond_wait(&test_cond, &test_lock);
         entered = 0; /* left the hold: expect_show_ui_total waits for this */
     }
-    int result = fail_view && !strcmp(c->type, "updateViewArea") ? -6729 : 0;
-    if (result)
+    int result = 0;
+    if (fail_view && !strcmp(c->type, "updateViewArea")) {
+        result = -6729;
         fail_view = 0;
+    } else if (fail_show_ui && !strcmp(c->type, "showUI")) {
+        result = -6700;
+        fail_show_ui = 0;
+    }
     pthread_cond_broadcast(&test_cond);
     pthread_mutex_unlock(&test_lock);
     if (!result && completion)
@@ -259,7 +273,7 @@ static void schedule_state(unsigned kind) {
     if (kind == 0)
         (void)zone_send_mode(1, 2, 250, NULL);
     else if (kind == 1)
-        (void)alt_send_cluster_night_mode(1, 1, "fault-test");
+        (void)alt_send_cluster_night_mode_seq(1, 1, "fault-test", ++test_night_seq);
     else if (kind == 2)
         (void)alt_show_ui_for_mode(1, 0, "fault-test");
     else
@@ -298,9 +312,18 @@ static void state_construction_faults(void) {
                                      {"nightMode", NULL}};
         if (kind < 2)
             for (unsigned k = 0; numbers[kind][k]; ++k) {
+                const void *saved_t = cf_bool_true, *saved_f = cf_bool_false;
+                if (kind == 1) {
+                    /* Exercise the set_i64 fallback fault path for nightMode. */
+                    cf_bool_true = cf_bool_false = NULL;
+                }
                 fail_number = numbers[kind][k];
                 schedule_state(kind);
                 fail_number = NULL;
+                if (kind == 1) {
+                    cf_bool_true = saved_t;
+                    cf_bool_false = saved_f;
+                }
                 assert_preserved(previous, objects);
             }
         if (kind == 0) {
@@ -347,16 +370,17 @@ static unsigned count_show_ui(void) {
             ++count;
     return count;
 }
-/* Waits until `target` showUI commands have been sent; returns the URL of the last. */
+/* Waits until `target` showUI commands have been sent; returns the URL of the target-th. */
 static const char *wait_show_ui(unsigned target) {
     struct timespec until;
     const char *url = "";
+    unsigned seen = 0;
     alt_deadline_after_ms(&until, 1500);
     pthread_mutex_lock(&test_lock);
     while (count_show_ui() < target)
         assert(pthread_cond_timedwait(&test_cond, &test_lock, &until) != ETIMEDOUT);
-    for (unsigned i = sent_count; i-- > 0;)
-        if (!strcmp(sent[i].type, "showUI")) {
+    for (unsigned i = 0; i < sent_count; ++i)
+        if (!strcmp(sent[i].type, "showUI") && ++seen == target) {
             url = sent[i].url;
             break;
         }
@@ -456,6 +480,8 @@ int main(void) {
     cf_arrm = make_array;
     cf_arrappi64 = array_append;
     dict_keycb = dict_valcb = arr_cb = (void *)1;
+    cf_bool_true = &fake_bool_true;
+    cf_bool_false = &fake_bool_false;
     sess_sendcmd = send_command;
     fake_cf_t *one = make_object(), *two = make_object();
     one->session = 1;
@@ -483,7 +509,7 @@ int main(void) {
     uint8_t steps = 8;
     zoom_on_cmd(0, 0, &steps, 1, NULL);
     for (int i = 0; i < 3; ++i)
-        assert(!alt_send_cluster_night_mode(1, i == 2, "test"));
+        assert(!alt_send_cluster_night_mode_seq(1, i == 2, "test", ++test_night_seq));
     for (int i = 1; i <= 3; ++i) {
         uint8_t area[3] = {(uint8_t)(i % 3), 250, 0};
         zone_on_cmd(0, 0, area, 3, NULL);
@@ -603,34 +629,56 @@ int main(void) {
         release_object(cmd_other);
         release_object(cmd_suggest);
     }
-    /* View-area switches and showUI.  A switch that keeps the URL sends nothing more:
-     * the compact safe area is off centre, so the phone lays the card out again by
-     * itself.  A switch that changes the URL sends the new URL once.  The URLs are
-     * spelled out here, independently of the production constants. */
+    /* View-area switches and showUI (#212).
+     * Fullscreen safeArea is strictly right-of-centre so iOS's automatic layout
+     * is deterministically Right (3) on both LHD and RHD cars.  When fullscreen
+     * wants a non-automatic card position (Center or Left), showUI primes Right
+     * first and chains the wanted URL on ACK so CarPlaySupport mutates the
+     * automatic layout object in place and keeps showETAWithTurnCard=1.
+     * Right (already automatic), Sport/Classic (topAligned = automatic), map-only
+     * RGI, and failed switches do not run the two-step prime. */
     {
         const char *off_center = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=topAligned&showSpeedLimit=no";
+        const char *off_left = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=leftAligned&showSpeedLimit=no";
         const char *off_right = "maps:/car/instrumentcluster?showETA=yes&maneuverLayout=rightAligned&showSpeedLimit=no";
         const char *map_center = "maps:/car/instrumentcluster/map?showETA=no&maneuverLayout=topAligned&showSpeedLimit=no";
         unsigned shown;
-        /* two safe areas with one centre x leave a third-party card misplaced */
+        /* Fullscreen safeArea strictly right-of-centre (#212) and distinct from Classic/Sport (#119) */
+        assert(2 * FULL_SAFE_X + FULL_SAFE_W > CLUSTER_W);
+        assert(2 * BALANCED_FULL_SAFE_X + BALANCED_FULL_SAFE_W > BALANCED_W);
+        assert(2 * COMPACT_FULL_SAFE_X + COMPACT_FULL_SAFE_W > COMPACT_W);
         assert(2 * CLASSICSCREEN_SAFE_X + CLASSICSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W);
         assert(2 * SMALLSCREEN_SAFE_X + SMALLSCREEN_SAFE_W != 2 * FULL_SAFE_X + FULL_SAFE_W);
         assert(CLASSICSCREEN_SAFE_X == 538 && CLASSICSCREEN_SAFE_W == 360);
 
+        /* /info initialURL primes Right when Fullscreen wants Center or Left. */
+        alt_layout_set(ALT_LAYOUT_CENTER);
+        assert(!strcmp(alt_cluster_initial_url(ALT_ZONE_FULLSCREEN), off_right));
+        assert(!strcmp(alt_cluster_initial_url(ALT_ZONE_CLASSICSCREEN), off_center));
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        assert(!strcmp(alt_cluster_initial_url(ALT_ZONE_FULLSCREEN), off_right));
+        assert(!strcmp(alt_cluster_initial_url(ALT_ZONE_SPORTSCREEN), off_center));
+        alt_layout_set(ALT_LAYOUT_RIGHT);
+        assert(!strcmp(alt_cluster_initial_url(ALT_ZONE_FULLSCREEN), off_right));
+
         expect_show_ui_total(0, &shown); /* quiescent: nothing pending */
         alt_layout_set(ALT_LAYOUT_CENTER);
+        /* Current mode is SPORTSCREEN (from failed_area above): topAligned is automatic, single showUI. */
+        assert(alt_zone_mode_get() == ALT_ZONE_SPORTSCREEN);
         assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
         assert(!strcmp(wait_show_ui(++shown), off_center));
 
-        /* Centre keeps its URL in every zone: no showUI follows a switch */
+        /* Classic/Sport keep Center with no extra showUI; entering Fullscreen re-primes Right->Center. */
         switch_zone(ALT_ZONE_CLASSICSCREEN);
         expect_show_ui_total(shown, NULL);
         switch_zone(ALT_ZONE_FULLSCREEN);
-        expect_show_ui_total(shown, NULL);
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
         switch_zone(ALT_ZONE_SPORTSCREEN);
         expect_show_ui_total(shown, NULL);
         switch_zone(ALT_ZONE_FULLSCREEN);
-        expect_show_ui_total(shown, NULL);
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
 
         /* map only (cards hidden during guidance): one URL for every zone and layout */
         alt_rgi_active_set(1);
@@ -641,6 +689,7 @@ int main(void) {
         expect_show_ui_total(shown, NULL);
         alt_rgi_active_set(0);
         assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), off_right));
         assert(!strcmp(wait_show_ui(++shown), off_center));
 
         /* a failed switch sends no showUI */
@@ -662,10 +711,23 @@ int main(void) {
             pthread_mutex_unlock(&test_lock);
             expect_show_ui_total(shown, NULL);
             switch_zone(ALT_ZONE_FULLSCREEN);
-            expect_show_ui_total(shown, NULL);
+            assert(!strcmp(wait_show_ui(++shown), off_right));
+            assert(!strcmp(wait_show_ui(++shown), off_center));
         }
 
-        /* Left and Right change on the way in: one showUI each way */
+        /* Left in Fullscreen primes Right->Left; Classic sends Center; back to Fullscreen primes Right->Left. */
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_left));
+        switch_zone(ALT_ZONE_CLASSICSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_left));
+        expect_show_ui_total(shown, NULL);
+
+        /* Right is already automatic in Fullscreen: single showUI each way, no prime. */
         alt_layout_set(ALT_LAYOUT_RIGHT);
         assert(!alt_show_ui_for_mode(1, alt_zone_mode_get(), "test"));
         assert(!strcmp(wait_show_ui(++shown), off_right));
@@ -673,6 +735,84 @@ int main(void) {
         assert(!strcmp(wait_show_ui(++shown), off_center));
         switch_zone(ALT_ZONE_FULLSCREEN);
         assert(!strcmp(wait_show_ui(++shown), off_right));
+        expect_show_ui_total(shown, NULL);
+
+        /* P2 #6: Overlapping trigger while Step 1 Right is queued must NOT send
+         * premature Left before ACK; only Right -> Left after ACK.
+         * First settle on Center so accepted_url != Right (prime is actually needed). */
+        alt_layout_set(ALT_LAYOUT_CENTER);
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "layout"));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+        expect_show_ui_total(shown, NULL);
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        block_worker();
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "first-IDR"));
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "first-IDR"));
+        unblock_worker();
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_left));
+        expect_show_ui_total(shown, NULL);
+
+        /* P2 #6: Failed Step 1 prime must fall back directly to Left once (never strand Right). */
+        alt_layout_set(ALT_LAYOUT_CENTER);
+        pthread_mutex_lock(&test_lock);
+        fail_show_ui = 1;
+        pthread_mutex_unlock(&test_lock);
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "viewArea-ack"));
+        assert(!strcmp(wait_show_ui(++shown), off_right)); /* failed attempt */
+        assert(!strcmp(wait_show_ui(++shown), off_center)); /* fallback */
+        expect_show_ui_total(shown, NULL);
+
+        /* P2 #7: Newer RGI /map intent supersedes queued prime and rejects stale follow-up seq. */
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        block_worker();
+        uint64_t stale_seq = alt_ui_intent_get();
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "viewArea-ack"));
+        alt_rgi_active_set(1);
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "rgi"));
+        /* Stale follow-up built before the RGI edge is rejected at queue admission. */
+        assert(alt_show_ui_url(1, ALT_ZONE_FULLSCREEN, off_left, "stale-followup", 0, stale_seq) == ALT_CMD_SUPERSEDED);
+        unblock_worker();
+        assert(!strcmp(wait_show_ui(++shown), map_center));
+        expect_show_ui_total(shown, NULL);
+        alt_rgi_active_set(0);
+
+        /* Round 2 P2: Replaying identical layout/url_mode/rgi/zone must NOT bump intent_seq
+         * or cancel an in-flight Step 1 prime. */
+        alt_layout_set(ALT_LAYOUT_CENTER);
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "layout"));
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+        expect_show_ui_total(shown, NULL);
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        block_worker();
+        uint64_t seq_before = alt_ui_intent_get();
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "layout"));
+        alt_layout_set(ALT_LAYOUT_LEFT);
+        alt_url_mode_set(alt_url_mode_get());
+        alt_rgi_active_set(0);
+        alt_zone_mode_set(ALT_ZONE_FULLSCREEN);
+        assert(alt_ui_intent_get() == seq_before);
+        /* Overlapping suggestUI while Step 1 prime is pending must coalesce (no duplicate Right). */
+        assert(!alt_show_ui_for_mode(1, ALT_ZONE_FULLSCREEN, "suggestUI"));
+        unblock_worker();
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_left));
+        expect_show_ui_total(shown, NULL);
+
+        /* Round 2 P2: Zone change advances queue watermark even without enqueuing a new showUI,
+         * rejecting an older fullscreen Right prime built before the zone change. */
+        switch_zone(ALT_ZONE_CLASSICSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_center));
+        expect_show_ui_total(shown, NULL);
+        alt_zone_mode_set(ALT_ZONE_FULLSCREEN);
+        uint64_t old_full_seq = alt_ui_intent_get();
+        alt_zone_mode_set(ALT_ZONE_CLASSICSCREEN);
+        assert(alt_show_ui_url(1, ALT_ZONE_FULLSCREEN, off_right, "stale-prime", 1, old_full_seq) == ALT_CMD_SUPERSEDED);
+        expect_show_ui_total(shown, NULL);
+        switch_zone(ALT_ZONE_FULLSCREEN);
+        assert(!strcmp(wait_show_ui(++shown), off_right));
+        assert(!strcmp(wait_show_ui(++shown), off_left));
         expect_show_ui_total(shown, NULL);
     }
     /* Concurrent rapid area changes exercise real completion/state reads. */
@@ -684,7 +824,7 @@ int main(void) {
     block_worker();
     steps = 8;
     zoom_on_cmd(0, 0, &steps, 1, NULL);
-    assert(!alt_send_cluster_night_mode(1, 0, "old"));
+    assert(!alt_send_cluster_night_mode_seq(1, 0, "old", ++test_night_seq));
     publish_owner(two, 2);
     alt_command_revoke(1);
     steps = 1;

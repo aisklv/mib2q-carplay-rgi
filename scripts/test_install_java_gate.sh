@@ -4,13 +4,15 @@
 #  - train_verified(): only the trains this release was verified on;
 #  - read_train()/train_field(): the E2P train (modifyE2P r 3A0 19, bytes spaced or not)
 #    decodes to text and splits into platform/region/brand/version;
-#  - read_amp(): the amplifier coding byte (modifyE2P r FC 1) -> external / internal / unknown.
+#  - read_amp(): the amplifier coding byte (modifyE2P r FC 1) -> external / internal / unknown;
+#  - read_usb_coding()/check_usb_coding(): 5F byte 19 (modifyE2P r 104 1, bits 6-7) -> ipod / usb_full / charging_only / off / unknown.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=$ROOT/install_MoreIncredibleBash/mod/custom.sh
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 { echo 'set -u'
-  sed -n '/^java_jar()/,/^}/p;/^train_verified()/,/^}/p;/^e2p_bytes()/,/^}/p;/^E2P_READ=/p;/^read_train()/,/^}/p;/^train_field()/,/^}/p;/^E2P_AMP_READ=/p;/^read_amp()/,/^}/p;/^gate_audio()/,/^}/p' "$SRC"
+  echo 'STOCK_TMP=/tmp'
+  sed -n '/^java_jar()/,/^}/p;/^train_verified()/,/^}/p;/^e2p_bytes()/,/^}/p;/^E2P_READ=/p;/^read_train()/,/^}/p;/^train_field()/,/^}/p;/^E2P_AMP_READ=/p;/^read_amp()/,/^}/p;/^E2P_USB_READ=/p;/^read_usb_coding()/,/^}/p;/^check_usb_coding()/,/^}/p;/^E2P_CAR_READ=/p;/^read_car_name()/,/^}/p;/^gate_audio()/,/^}/p' "$SRC" "$ROOT/deploy/binpatch/stock_guard.sh"
 } > "$T/f.sh"
 fail() { echo "FAIL ($1): $2"; exit 1; }
 shells=
@@ -19,14 +21,14 @@ for sh in $shells; do
     # Truncated names and KR strings below are synthetic negative-test inputs,
     # not an inventory of real firmware releases.
     for case in MHI2Q_US_AUG22_P508:carplay_hook.jar MHI2Q_ER_AUG22_P509:carplay_hook.jar MHI2Q_JP_AUG22_P101:carplay_hook.jar \
-                MHI2Q_CN_AUG22_K100:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1404:carplay_hook_cn.jar MHI2Q_KR_AUG22_P500: :; do
+                MHI2Q_CN_AUG22_K100:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1002:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1301:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1404:carplay_hook_cn.jar MHI2Q_KR_AUG22_P500: :; do
         train=${case%%:*}; want=${case#*:}
         got=$("$sh" -c ". $T/f.sh; TRAIN=$train; java_jar")
         [ "$got" = "$want" ] || fail "$sh" "train '$train' -> '$got', want '$want'"
     done
-    for case in MHI2Q_US_AUG22_P5087:y MHI2Q_ER_AUG22_P5092:y MHI2Q_ER_AUG22_P5152:y MHI2Q_JP_AUG22_P1017:y MHI2Q_CN_AUG22_K1004:y MHI2Q_CN_AUG22_P1404:y \
+    for case in MHI2Q_US_AUG22_P5087:y MHI2Q_ER_AUG22_P5092:y MHI2Q_ER_AUG22_P5152:y MHI2Q_JP_AUG22_P1017:y MHI2Q_CN_AUG22_K1004:y MHI2Q_CN_AUG22_P1002:y MHI2Q_CN_AUG22_P1301:y MHI2Q_CN_AUG22_P1404:y \
                 MHI2Q_US_AUG22_P4246:n MHI2Q_US_AUG22_P4171:n MHI2Q_ER_AUG22_P4170:n MHI2Q_US_AUG22_P508:n \
-                MHI2Q_ER_AUG22_P50921:n MHI2Q_CN_AUG22_P1002:n MHI2Q_CN_AUG22_P140:n MHI2Q_CN_AUG22_P14040:n MHI2Q_KR_AUG22_P5000:n :n; do
+                MHI2Q_ER_AUG22_P50921:n MHI2Q_CN_AUG22_P100:n MHI2Q_CN_AUG22_P10020:n MHI2Q_CN_AUG22_P130:n MHI2Q_CN_AUG22_P13010:n MHI2Q_CN_AUG22_P140:n MHI2Q_CN_AUG22_P14040:n MHI2Q_KR_AUG22_P5000:n :n; do
         train=${case%:*}; want=${case##*:}
         got=$("$sh" -c ". $T/f.sh; TRAIN=$train; train_verified && echo y || echo n")
         [ "$got" = "$want" ] || fail "$sh" "train_verified '$train' -> '$got', want '$want'"
@@ -35,6 +37,8 @@ for sh in $shells; do
 
     # modifyE2P output: address, then the bytes, spaced (1-2 lines) or run together
     printf '0x000003a0 4d 48 49 32 51 5f 43 4e 5f 41 55 47 32\n0x000003ad 32 5f 4b 31 30 30 34\n' > "$T/cn"
+    printf '0x3a0: 4d484932515f434e5f41554732325f5031303032\n' > "$T/cn1002"
+    printf '0x3a0: 4d484932515f434e5f41554732325f5031333031\n' > "$T/cn1301"
     printf '0x3a0: 4d484932515f434e5f41554732325f5031343034\n' > "$T/cn1404"
     printf '0x3a0: 4D484932515F55535F41554732325F5035303837\n' > "$T/us"
     printf 'E2P read\n0x000003a0 4d 48 49 32 5f 45 52 5f 56 57 47 31 33 5f 50 34 35 32 31\n' > "$T/vw"
@@ -43,7 +47,7 @@ for sh in $shells; do
     printf '0x3a0 \t4d 48 49 32 51 5f 55 53 5f 41 55 47 32 32 5f 50\n0x3b0 \t35 30 38 37 20 20 20 20 20\n' > "$T/sp"
     printf '0x3a0 \t4d 48 49 32 51 5f 55 53 5f 41 55 47 32 32 5f 50\n0x3b0 \t35 30 38 37 ff ff ff ff ff\n' > "$T/ff"
     printf '0x3a0 \t4d 48 49 32 51 5f 45 52 5f 41 55 47 32 32 5f 50\n0x3b0 \t35 30 39 32 00 41 42 20 31\n' > "$T/nul"
-    for case in "cn:MHI2Q_CN_AUG22_K1004:MHI2Q:CN:AUG22:K1004" "cn1404:MHI2Q_CN_AUG22_P1404:MHI2Q:CN:AUG22:P1404" "us:MHI2Q_US_AUG22_P5087:MHI2Q:US:AUG22:P5087" \
+    for case in "cn:MHI2Q_CN_AUG22_K1004:MHI2Q:CN:AUG22:K1004" "cn1002:MHI2Q_CN_AUG22_P1002:MHI2Q:CN:AUG22:P1002" "cn1301:MHI2Q_CN_AUG22_P1301:MHI2Q:CN:AUG22:P1301" "cn1404:MHI2Q_CN_AUG22_P1404:MHI2Q:CN:AUG22:P1404" "us:MHI2Q_US_AUG22_P5087:MHI2Q:US:AUG22:P5087" \
                 "vw:MHI2_ER_VWG13_P4521:MHI2:ER:VWG13:P4521" "po:MHI2Q_ER_POG24_P5000:MHI2Q:ER:POG24:P5000" \
                 "sp:MHI2Q_US_AUG22_P5087:MHI2Q:US:AUG22:P5087" "ff:MHI2Q_US_AUG22_P5087:MHI2Q:US:AUG22:P5087" \
                 "nul:MHI2Q_ER_AUG22_P5092:MHI2Q:ER:AUG22:P5092"; do
@@ -60,6 +64,79 @@ for sh in $shells; do
         got=$(E2P_AMP_READ="echo $line" "$sh" -c ". $T/f.sh; read_amp; echo \$AMP")
         [ "$got" = "$want" ] || fail "$sh" "amp '$line' -> '$got', want '$want'"
     done
+    for case in "0x00000104 e4:ipod" "0x104: C0:ipod" "0x104: ff:ipod" \
+                "0x00000104 a4:usb_full" "0x104: 80:usb_full" "0x104: BF:usb_full" \
+                "0x00000104 44:charging_only" "0x104: 7f:charging_only" \
+                "0x00000104 04:off" "0x104: 3f:off" \
+                "0x00000104 zz:unknown" "0x104: failed:unknown" "0x104: bad read:unknown" \
+                "0x000000fc 02:unknown" "0x0001104 e4:unknown" "0x104 e4 00:unknown" ":unknown"; do
+        line=${case%:*}; want=${case##*:}
+        got=$(E2P_USB_READ="echo $line" "$sh" -c ". $T/f.sh; read_usb_coding; echo \$USB_CODING")
+        [ "$got" = "$want" ] || fail "$sh" "usb_coding '$line' -> '$got', want '$want'"
+    done
+    # Non-zero reader exit must be rejected as unknown even if stdout contains a valid 0x104 byte
+    cat > "$T/usb_fail_rc.sh" <<'EOF'
+#!/bin/sh
+echo "0x00000104 e4"
+exit 1
+EOF
+    chmod 755 "$T/usb_fail_rc.sh"
+    got=$(E2P_USB_READ="$T/usb_fail_rc.sh" "$sh" -c ". $T/f.sh; read_usb_coding; echo \$USB_CODING")
+    [ "$got" = "unknown" ] || fail "$sh" "usb_fail_rc -> '$got', want 'unknown'"
+    # Realistic multi-line modifyE2P stdout (DSI header line + tabbed hex byte)
+    printf 'Wait for DSI to connect...\n0x104 \ta4 \n' > "$T/usb_multiline"
+    got=$(E2P_USB_READ="cat $T/usb_multiline" "$sh" -c ". $T/f.sh; read_usb_coding; echo \$USB_CODING:\$USB_CODING_HEX")
+    [ "$got" = "usb_full:a4" ] || fail "$sh" "usb_multiline -> '$got', want 'usb_full:a4'"
+    for case in "a4:usb_full" "44:charging_only" "04:off"; do
+        hx=${case%%:*}; want=${case#*:}
+        got=$(E2P_USB_READ="echo 0x00000104 $hx" "$sh" -c ". $T/f.sh; check_usb_coding")
+        case $got in *"WARN: 5F coding byte 19"*"USB=$want"*"carplay_activation"*) ;; *) fail "$sh" "missing $want warning: $got" ;; esac
+    done
+    got=$(E2P_USB_READ="echo 0x00000104 e4" "$sh" -c ". $T/f.sh; check_usb_coding")
+    case $got in *WARN*) fail "$sh" "unexpected warning for ipod: $got" ;; *"iPod (USB bits OK"*) ;; *) fail "$sh" "missing ipod message: $got" ;; esac
+    got=$(E2P_USB_READ="false" "$sh" -c ". $T/f.sh; check_usb_coding")
+    case $got in *WARN*) fail "$sh" "unreadable usb coding must not print WARN: $got" ;; *"unreadable"*) ;; *) fail "$sh" "missing unreadable status: $got" ;; esac
+    # 5F car model decoding from E2P 0xF1..0xF3 (#237)
+    for case in \
+        "0x000000f1 01 94 53=Audi S5" \
+        "0xf1: 019453=Audi S5" \
+        "0x000000f1 01 94 63=Audi RS5" \
+        "0x000000f1 01 94 03=Audi A5" \
+        "0x000000f1 01 94 01=Audi A4" \
+        "0x000000f1 01 94 52=Audi S4" \
+        "0x000000f1 01 94 62=Audi RS4" \
+        "0x000000f1 01 24 06=Audi Q5" \
+        "0x000000f1 01 24 56=Audi SQ5" \
+        "0x000000f1 01 37 06=Audi Q7" \
+        "0x000000f1 01 37 56=Audi SQ7" \
+        "0x000000f1 01 72 06=Audi Q2" \
+        "0x000000f1 01 73 03=Audi A3" \
+        "0x000000f1 01 73 63=Audi RS3" \
+        "0x000000f1 01 33 04=Audi TT" \
+        "0x000000f1 01 33 55=Audi TTS" \
+        "0x000000f1 01 33 64=Audi TT RS" \
+        "0x000000f1 01 27 04=Audi R8" \
+        "0x000000f1 02 94 53=Audi" \
+        "0x000000f1 01 94=Audi" \
+        "0x000000f1 01 94 53 00=Audi" \
+        "0x000000f1 zz 94 53=Audi" \
+        "0x000000f2 01 94 53=Audi" \
+        "=Audi"; do
+        line=${case%%=*}; want=${case#*=}
+        got=$(E2P_CAR_READ="echo $line" "$sh" -c ". $T/f.sh; read_car_name; echo \"\$CAR_NAME\"")
+        [ "$got" = "$want" ] || fail "$sh" "car_name '$line' -> '$got', want '$want'"
+    done
+    # gate_audio writes CP_VEHICLE_DISPLAY_NAME default and honors explicit runtime override
+    cp "$ROOT/deploy/smartphone_integrator/carplay.env" "$T/carplay_car.env"
+    ENV_FILE="$T/carplay_car.env" E2P_AMP_READ="echo 0xfc 02" E2P_CAR_READ="echo 0x000000f1 01 94 53" \
+        DEVA_PATCHED=1 DEVA_CHANNELS=6 "$sh" -c ". $T/f.sh; gate_audio" > "$T/car-log"
+    got=$("$sh" -c "unset CP_VEHICLE_DISPLAY_NAME; . $T/carplay_car.env; echo \"\$CP_VEHICLE_DISPLAY_NAME\"")
+    [ "$got" = "Audi S5" ] || fail "$sh" "carplay.env CP_VEHICLE_DISPLAY_NAME='$got', want 'Audi S5'"
+    got=$("$sh" -c "export CP_VEHICLE_DISPLAY_NAME='Custom S5'; . $T/carplay_car.env; echo \"\$CP_VEHICLE_DISPLAY_NAME\"")
+    [ "$got" = "Custom S5" ] || fail "$sh" "carplay.env override CP_VEHICLE_DISPLAY_NAME='$got', want 'Custom S5'"
+    printf 'My Custom Audi\r\n' > "$T/vehicle_name"
+    got=$("$sh" -c "unset CP_VEHICLE_DISPLAY_NAME; CP_VEHICLE_NAME_FILE='$T/vehicle_name' . $T/carplay_car.env; echo \"\$CP_VEHICLE_DISPLAY_NAME\"")
+    [ "$got" = "My Custom Audi" ] || fail "$sh" "vehicle_name file override='$got', want 'My Custom Audi'"
     # Execute the real carplay.env after gate_audio: single AUDIO_AMP_MODE hardware
     # profile derives AUDIO_DEVA_PATCHED, AUDIO_EXTERNAL_AMP, AUDIO_SPATIAL,
     # AUDIO_SPATIAL_ATMOS, and AUDIO_UPMIX_PROFILE cleanly without modifying carplay_startup.sh.

@@ -2,6 +2,7 @@
  * adapter; only the media admission lookup is a fixture. No HMI/audio mock. */
 #include "../../../hook/wireless/audio_stream.h"
 #include "../../../hook/wireless/audio_queue.h"
+#include "../../../hook/wireless/media.h"
 #include "../../../hook/wireless/advertisement.h"
 #include "wireless_audio_aac_vectors.h"
 #include <assert.h>
@@ -26,7 +27,7 @@ static void timeout_stack(int signal,siginfo_t *info,void *context)
 
 int RTPJitterBufferInit(void *,int,int,int);
 int RTPJitterBufferRead(void *,void *,size_t);
-int RTPJitterBufferReset(void *);
+void RTPJitterBufferReset(void *);
 void RTPJitterBufferFree(void *);
 int RTPJitterBufferPutBusyNode(void *,void *);
 static void *owned;
@@ -40,9 +41,14 @@ int carplay_wireless_receiver_ready(void) { return 1; }
 int carplay_wireless_copy_pairing_identity(char *id,size_t size,uint8_t key[32])
 { snprintf(id,size,"QNX-AUDIO-UNIT");if(key)memset(key,0,32);return 0; }
 void cp_wireless_advertisement_failed(void) { ++advertisement_failed; }
-uint64_t cp_media_audio_format(void *j) { return j==owned?format:j==owned_aac?(UINT64_C(1)<<23):0; }
-unsigned cp_media_audio_latency(void *j) { (void)j; return 0; }
-int cp_media_audio_is_alt(void *j) { (void)j; return 0; }
+int cp_media_audio_lookup(void *j, struct cp_media_audio_info *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (j == owned) { out->format = format; return 1; }
+    if (j == owned_aac) { out->format = UINT64_C(1) << 23; return 1; }
+    return 0;
+}
 int cp_media_enabled(void) { return 1; }
 static unsigned emissions;
 static cp_audio_codec *mic_decoder;
@@ -119,15 +125,15 @@ int main(void)
     assert(cp_advertisement_available());
     /* Construct /info using the target CFLite, including real retain/release
      * callbacks. Validate the new capability type102 before booting iOS. */
-    void *(*dict)(void *,long,const void *,const void *)=dlsym(library,"CFDictionaryCreateMutable");
-    void *(*array)(void *,long,const void *)=dlsym(library,"CFArrayCreateMutable");
+    void *(*dict)(void *,int,const void *,const void *)=dlsym(library,"CFDictionaryCreateMutable");
+    void *(*array)(void *,int,const void *)=dlsym(library,"CFArrayCreateMutable");
     void *(*str)(void *,const char *,unsigned)=dlsym(library,"CFStringCreateWithCString");
-    void (*setnum)(void *,const void *,int64_t)=dlsym(library,"CFDictionarySetInt64");
+    int (*setnum)(void *,const void *,int64_t)=dlsym(library,"CFDictionarySetInt64");
     void (*setvalue)(void *,const void *,const void *)=dlsym(library,"CFDictionarySetValue");
     void (*append)(void *,const void *)=dlsym(library,"CFArrayAppendValue");
     void (*release)(const void *)=dlsym(library,"CFRelease");
-    long (*count)(const void *)=dlsym(library,"CFArrayGetCount");
-    void *(*at)(const void *,long)=dlsym(library,"CFArrayGetValueAtIndex");
+    int (*count)(const void *)=dlsym(library,"CFArrayGetCount");
+    void *(*at)(const void *,int)=dlsym(library,"CFArrayGetValueAtIndex");
     int64_t (*getnum)(void *,const void *,int *)=dlsym(library,"CFDictionaryGetInt64");
     void *kc=dlsym(library,"kCFLDictionaryKeyCallBacksCFLTypes"),*vc=dlsym(library,"kCFLDictionaryValueCallBacksCFLTypes");
     void *ac=dlsym(library,"kCFLArrayCallBacksCFLTypes");
@@ -162,6 +168,27 @@ int main(void)
     }
     assert(seen103==1);release(extended);release(extendedkey);
     cp_advertisement_info(NULL,info);assert(count(formats)==3); /* no borrowed contract */
+    /* Patched deva advertises 24 kHz-only voice input (0x40, no 16 kHz bit 4):
+     * type=100 must drop 16 kHz Opus (bit 28) -> CP_AUDIO_OPUS_HI (24k|48k),
+     * idempotently across repeated /info passes (#192). */
+    void *info24=dict(0,0,kc,vc),*formats24=array(0,0,ac);
+    void *e100=dict(0,0,kc,vc),*e101=dict(0,0,kc,vc);
+    setnum(e100,typekey,100);setnum(e100,inkey,0x40);setnum(e100,outkey,0x8040);
+    setnum(e101,typekey,101);setnum(e101,outkey,0x4000);
+    append(formats24,e100);release(e100);append(formats24,e101);release(e101);
+    setvalue(info24,formatskey,formats24);
+    cp_advertisement_info(0,info24);
+    assert(!advertisement_failed && count(formats24)==3);
+    assert((uint64_t)getnum(at(formats24,0),inkey,0)==CP_AUDIO_OPUS_HI);
+    assert((uint64_t)getnum(at(formats24,0),outkey,0)==CP_AUDIO_OPUS_HI);
+    assert((uint64_t)getnum(at(formats24,1),outkey,0)==CP_AUDIO_OPUS);
+    assert((uint64_t)getnum(at(formats24,2),outkey,0)==CP_AUDIO_AAC_48K);
+    /* Repeated final pass must preserve CP_AUDIO_OPUS_HI. */
+    cp_advertisement_info(0,info24);
+    assert(!advertisement_failed);
+    assert((uint64_t)getnum(at(formats24,0),inkey,0)==CP_AUDIO_OPUS_HI);
+    assert((uint64_t)getnum(at(formats24,0),outkey,0)==CP_AUDIO_OPUS_HI);
+    release(formats24);release(info24);
     release(typekey);release(inkey);release(outkey);release(formatskey);release(formats);release(info);
     assert(cp_wireless_audio_asbd(format,asbd,&bits) && bits==16 && asbd[0]==48000 && asbd[5]==2);
     int init=RTPJitterBufferInit(jitter,48000,2,0);
@@ -203,7 +230,7 @@ int main(void)
     pthread_mutex_unlock(&mic_gate);assert(!pthread_join(mic_thread,NULL));assert(emissions==2);
     RTPJitterBufferFree(aac_jitter);owned_aac=NULL;free(aac_reference);
     puts("AAC_RX_OPUS_TX_PASS real native AAC PCM while Opus microphone emit is blocked");
-    assert(!RTPJitterBufferReset(jitter));
+    RTPJitterBufferReset(jitter);
     assert(!RTPJitterBufferRead(jitter,out,sizeof(out)));
     for(unsigned i=0;i<960;++i)assert(!out[i]);
     RTPJitterBufferFree(jitter);
@@ -213,7 +240,7 @@ int main(void)
     assert(RTPJitterBufferInit(jitter,48000,4,0));
     assert(cp_wireless_audio_receive(jitter,9000,au,n));
     assert(!RTPJitterBufferInit(jitter,48000,2,0));
-    assert(!RTPJitterBufferReset(jitter));
+    RTPJitterBufferReset(jitter);
     RTPJitterBufferFree(jitter);
     setenv("CARPLAY_DIO_OWNER_MODE","wired",1);
     assert(!cp_wireless_audio_asbd(format,asbd,&bits));

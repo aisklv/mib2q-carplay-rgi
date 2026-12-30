@@ -10,6 +10,9 @@ Implemented here:
 - Pair Setup and Pair Verify server state machines, with identity/peer store.
 - Plaintext Verify M4 completion followed by encrypted control HTTP on the
   same stock socket, with the stock message parser and response writer.
+- Pairing gate in front of the stock receiver: until Verify completes, only
+  the two pairing requests and a `GET /info` without a body are served;
+  everything else gets 403.
 - Original MFi signature/certificate exports as the real chip adapter.
 - Same-process pairing ID export for receiver bridge; ID is separate from pk.
 - Pinned 210 ABI guard, at most eight connections, bounded pairing bodies,
@@ -30,7 +33,7 @@ This build must not be installed by the older 280 replacement bundle.
 ## Offline build and test
 
 ```sh
-bash scripts/build_hook_wireless.sh
+bash scripts/build_hook.sh
 python3 tests/carplay_lab/qnx/qemu_capture.py --wireless-hook-qemu \
   --mesh --start-experiment --seed-display --skip-hid-qemu \
   --mdnsd --mock-mac-qemu --interface-lo0-qemu
@@ -41,8 +44,8 @@ python3 wireless/integration/build_stock210_review.py
 cargo test --manifest-path wireless/daemon/Cargo.toml
 ```
 
-The dedicated build writes `build/wireless/libcarplay_hook.so`; the ordinary
-wired build keeps `HOOK_WIRELESS=0`. The wireless build also contains the
+The unified build writes `build/wireless/libcarplay_hook.so` (and
+`libcarplay_apac.so`) with wired, wireless, audio, and the
 production receiver bridge (`wireless/receiver_bridge`, formerly the separate
 `libdio_receiver_bridge.so`): `dio_bridge_*.c` compile each bridge source under
 `dio_bridge_profile.h`. It adds eight interposers to the export allowlist
@@ -50,12 +53,12 @@ production receiver bridge (`wireless/receiver_bridge`, formerly the separate
 `AirPlayReceiverServerCreate`, `AirPlayReceiverServerSetDelegate`,
 `DNSServiceRegister`) and serves CPRX on `127.0.0.1:57343`. All of them pass
 straight through to the stock symbol unless `CARPLAY_DIO_OWNER_MODE=wireless`,
-so the same library is the only DIO preload for wired and wireless. `HOOK_AUDIO=0` can isolate control testing.
+so the same library is the only DIO preload for wired and wireless.
 To build just the pairing archive, run this from the repository root with
-Python 3, Docker and the local `qnx65-armv7-toolchain:8.5` image:
+Python 3, Docker and the local `qnx65-armv7-toolchain:latest` image:
 
 ```sh
-QNX_TOOLCHAIN_VARIANT=8.5 python3 hook/wireless/build_pairing.py
+python3 hook/wireless/build_pairing.py
 ```
 
 The builder compiles the pairing subset of `wireless/vendor/carplay/sdk/AccessorySDK/` and the QNX

@@ -8,6 +8,12 @@ cd "$PROJECT_DIR"
 cc -O1 -g -std=c99 -Wall -Wextra -Icommon -fsanitize=address,undefined \
     -fno-omit-frame-pointer tests/lane_guidance_test.c -o "$TEST_DIR/lane_guidance_test"
 "$TEST_DIR/lane_guidance_test"
+cc -O1 -g -std=c99 -Wall -Wextra -Icommon -fsanitize=address,undefined \
+    -fno-omit-frame-pointer tests/kdk_annotation_test.c -o "$TEST_DIR/kdk_annotation_test"
+"$TEST_DIR/kdk_annotation_test"
+cc -O1 -g -std=gnu99 -Wall -Wextra -Imaneuver_render -Icommon -fsanitize=address,undefined \
+    -fno-omit-frame-pointer tests/render_lazy_warmup_test.c -lpthread -lm -o "$TEST_DIR/render_lazy_warmup_test"
+"$TEST_DIR/render_lazy_warmup_test"
 if [ "$(uname)" = Darwin ]; then
     SCENE_OBJECTS=()
     for source in scene geometry layout lane_panel; do
