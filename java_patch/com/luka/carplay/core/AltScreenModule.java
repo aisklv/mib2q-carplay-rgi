@@ -7,10 +7,10 @@
  * Takeover waits for the renderer's first
  * posted PRISM/video frame; ownership intent still starts immediately. Disconnect restores 74.
  *
- * Top-Kombi (map over MOST, sysConst(541) != 2): the encoder shows only a context's first
- * displayable, so CarPlay stays in 81 = {99} with or without guidance, never 80/82; the encoder
- * runs at stock's 10 fps; stock rate writes are held off while CarPlay owns the cluster; and a
- * release restores the last stock context and rate instead of 74 (fallback 72 = {33}).
+ * Top-Kombi (map over MOST, sysConst(541) != 2): stock keeps terminal 1 - views, contexts and
+ * encoder rate - and only the picture of its MAP view is replaced (72 -> 81 = {99},
+ * MostClusterMap).  The worker composes that replacement while Maps on Cluster is on and the
+ * renderer has posted a frame, and withdraws it otherwise.  See docs/cluster-and-rgi/TOP_KOMBI_MOST.md.
  *
  * The CarPlay supervisor keeps both renderers alive for the dio_manager generation, so windows
  * 98/99 exist throughout the session. The only connected-session transition is 81 -> 80 after
@@ -22,7 +22,7 @@
  * switchContext(80/81) lands on exactly those contexts.
  *
  * There is exactly ONE persistent worker for the module lifetime and it is the SOLE caller of
- * DisplayManager.switchContext/setUpdateRate.  Single writer => two switches can never race the
+ * DisplayManager.switchContext on a Virtual Cockpit.  Single writer => two switches can never race the
  * bounce+settle, and no stale per-session worker can exist.  start()/stop() only publish the
  * desired context; the worker converges the cluster to it.
  *
@@ -32,8 +32,10 @@ package com.luka.carplay.core;
 
 import com.luka.carplay.bus.CarplayBus;
 import com.luka.carplay.cluster.ClusterLayerController;
+import com.luka.carplay.cluster.MostClusterMap;
 import com.luka.carplay.framework.Log;
 
+import de.audi.atip.base.IFrameworkAccess;
 import de.audi.atip.hmi.view.IDisplayManager;
 import de.audi.atip.start.ILastmodeStorage;
 import de.audi.tghu.fwhmi.IDisplayManagerKombiControl;
@@ -51,23 +53,18 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     private static final int CTX_BOUNCE       = 72;   /* kombi map — never ours; forces a real ctx change */
     private static final int BOUNCE_SLEEP_MS  = 180;  /* preContextSwitchHook settle (proven driver) */
     private static final long CONTEXT_RECONCILE_MS = 250L;
-    /* MOST cluster encoder rate while CarPlay owns it (never written on direct-LVDS FPK).  Stock
-     * CombiMapController runs a MOST cluster at FPS_FULL = 10 (reduced 1, off 0); start there until
-     * the encoder's CPU time and the cluster picture have been checked on a Top-Kombi car. */
-    private static final int CLUSTER_FPS      = 10;
+    /* MOST encoder rate for CarPlay's map where stock asks for its full rate (10).  Stock's own
+     * value until the encoder's CPU time and the picture have been checked on a Top-Kombi car. */
+    private static final int CLUSTER_FPS      = MostClusterMap.STOCK_FULL_RATE;
     /* Car-test knob for that rate: one decimal integer 1..30 (the phone sends at most 30) in this
-     * file, e.g. `echo 20 > /mnt/persist/carplay/cluster_fps`.  Read at every MOST takeover, so a
-     * new value applies from the next CarPlay connection without a reboot; delete the file to go
-     * back to CLUSTER_FPS.  Missing, unreadable or out-of-range content means CLUSTER_FPS. */
+     * file, e.g. `echo 20 > /mnt/persist/carplay/cluster_fps`.  Read whenever CarPlay's map is
+     * composed, so a new value applies from the next CarPlay connection without a reboot; delete
+     * the file to go back to CLUSTER_FPS.  Anything else in it means CLUSTER_FPS. */
     private static final String MOST_FPS_FILE = "/mnt/persist/carplay/cluster_fps";
     private static final int MOST_FPS_MAX = 30;
     private static volatile String mostFpsPath = MOST_FPS_FILE;   /* tests redirect it */
-    /* MOST release: the last stock terminal-1 context/rate DisplayManagerMIB2High recorded.  Ctx 74
-     * starts with the KDK maneuver (20), which the MOST encoder would capture alone, so without a
-     * recorded stock context the release falls back to the stock map context 72 = {33}. */
-    private static final int CTX_MOST_STOCK_FALLBACK = 72;
-    private static final int MOST_STOCK_FPS_DEFAULT = 10;
-    private static final int MOST_RELEASE_ATTEMPTS = 5;
+    private static final long MOST_PASS_TIMEOUT_MS = 1000L;       /* HMI thread busy: post again */
+    private static final int DISPLAYABLE_CARPLAY_MAP = 99;
     private static final int KOMBI_TYPE_G24   = 4;
     private static final int SYSCONST_KOMBI_VARIANT = 541;
     private static final int KOMBI_KDK_VIA_DISPLAYABLES = 2; /* A5/B9 FPK: direct LVDS2, stock never calls setUpdateRate */
@@ -95,15 +92,23 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     /* true while the cluster is on OUR context (set AFTER the physical switch completes). */
     private static volatile boolean clusterActive = false;
     private static volatile boolean platformSupported = true;
-    /* Stock CombiMapController only calls DisplayManager.setUpdateRate() on non-FPK (MOST)
-     * clusters (sysConst(541) != 2). On FPK/LVDS2 (displaymanager.json: Display 4 -> LVDS2),
-     * DisplayManager.setUpdateRate() blindly wakes unused videoencoderservice (CASIMostEncoder),
-     * which loops isoTX2/Venc1 open/close ~20x/s and triggers Qualcomm videoCore VCD_HWTimeoutHandler
-     * deadlock when altscreen_render opens Vdec2. Default true preserves MOST + unit tests. */
-    private static volatile boolean useMostEncoderRate = true;
-    /* Last terminal-1 context and encoder rate requested by stock code (not by our worker). */
+    /* Cluster over MOST (sysConst(541) != 2), re-read while CarPlay is connected: early in boot a
+     * MOST car can still report 2, the Virtual Cockpit value.  On FPK/LVDS2 nothing here may call
+     * DisplayManager.setUpdateRate(): it wakes the unused videoencoderservice (CASIMostEncoder),
+     * which loops isoTX2/Venc1 open/close ~20x/s and triggers the Qualcomm videoCore
+     * VCD_HWTimeoutHandler deadlock when altscreen_render opens Vdec2. */
+    private static volatile boolean mostCluster;
+    private static volatile IFrameworkAccess platformFw;
+    /* Last terminal-1 context requested by stock code (not by our worker). */
     private static volatile int stockClusterCtx = -1;
-    private static volatile int stockClusterRate = MOST_STOCK_FPS_DEFAULT;
+    /* MOST worker state, guarded by LOCK.  rendererSerial counts "renderer became ready" edges: a
+     * new one means a new window 99, and the encoder must be switched to it again. */
+    private static int rendererSerial;
+    private static int composedSerial;
+    private static boolean mostReapply;      /* stock's request must be re-issued before anything else */
+    private static int mostPasses;
+    private static boolean mostPassFailed;
+    private static boolean smartphoneNavHeld;
     private boolean enabled;
 
     /** DisplayManagerMIB2High: a stock (non-worker) terminal-1 context request, applied or blocked. */
@@ -111,17 +116,53 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         if (ctx >= 0 && ctx < CTX_CLUSTER) stockClusterCtx = ctx;
     }
 
-    /** DisplayManagerMIB2High: a stock (non-worker) terminal-1 encoder rate, applied or blocked. */
-    public static void noteStockClusterRate(int rate) {
-        if (rate >= 0 && rate <= 60) stockClusterRate = rate;
+    /** The last terminal-1 context stock asked for, or -1. */
+    public static int lastStockClusterContext() { return stockClusterCtx; }
+
+    /** The cluster shows a map streamed over MOST (Top-Kombi), as last read from the coding. */
+    public static boolean isMostCluster() { return mostCluster; }
+
+    /** CarPlay composes terminal 1 itself and stock switches must not reach it.  Never on MOST. */
+    public static boolean ownsClusterContext() { return !mostCluster && isConnected(); }
+
+    /** MOST: "navigation runs on the smartphone" makes stock put the cluster on compass, which
+     *  takes the MAP view away from CarPlay's own map and guidance. */
+    public static boolean holdsSmartphoneNavigation() {
+        return mostCluster && platformSupported && (connected || videoAvailable)
+            && (com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled() || navActive);
     }
 
-    /** True while CarPlay's map owns a MOST cluster: stock encoder-rate writes must not reach it. */
-    public static boolean ownsMostClusterRate() {
-        return useMostEncoderRate && isConnected();
+    private static void publishSmartphoneNavigationHold() {
+        boolean hold = holdsSmartphoneNavigation();
+        synchronized (LOCK) {
+            if (smartphoneNavHeld == hold) return;
+            smartphoneNavHeld = hold;
+        }
+        AltScreenNavStatusGate.refreshSmartphoneNavigation();
     }
 
-    /** MOST encoder rate for a CarPlay takeover: the trial file's value, else CLUSTER_FPS.
+    /** Re-read the cluster type; true when it changed.  A failed read keeps the last answer. */
+    private static boolean refreshPlatform() {
+        IFrameworkAccess fw = platformFw;
+        if (fw == null) return false;
+        int variant;
+        try { variant = fw.getSysConst(SYSCONST_KOMBI_VARIANT); }
+        catch (Throwable t) { return false; }
+        boolean most = variant != KOMBI_KDK_VIA_DISPLAYABLES;
+        synchronized (LOCK) {
+            if (mostCluster == most) return false;
+            mostCluster = most;
+            MostClusterMap.release();
+            mostReapply = most;      /* undo whatever the Virtual Cockpit path left on terminal 1 */
+            currentCtx = -1;
+            clusterActive = false;
+            LOCK.notifyAll();
+        }
+        Log.w(TAG, "cluster type: sysConst(541)=" + variant + " -> " + (most ? "MOST" : "Virtual Cockpit"));
+        return true;
+    }
+
+    /** MOST encoder rate for CarPlay's map: the trial file's value, else CLUSTER_FPS.
      *  WARN-level, because the production log threshold is WARN and a trial must be visible. */
     static int mostClusterFps() {
         String path = mostFpsPath;
@@ -147,13 +188,6 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         Log.w(TAG, "ignoring " + path + " (\"" + text + "\", want 1.." + MOST_FPS_MAX
             + "); MOST cluster rate " + CLUSTER_FPS + " fps");
         return CLUSTER_FPS;
-    }
-
-    /** The physical context a release writes for the logical stock target 74. */
-    private static int physicalStockContext() {
-        if (!useMostEncoderRate) return CTX_STOCK_CLUSTER;
-        int ctx = stockClusterCtx;
-        return (ctx >= 0 && ctx < CTX_CLUSTER) ? ctx : CTX_MOST_STOCK_FALLBACK;
     }
 
     /**
@@ -184,8 +218,10 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         return true;
     }
 
-    /** True while CarPlay's map stream (plane 99, ctx 80/81) is intended for the cluster. */
+    /** True while CarPlay's map stream (plane 99, ctx 80/81) is intended for the cluster.  On MOST
+     *  the stock map is on screen until CarPlay's is composed, so the roller stays with stock. */
     public static boolean isClusterMapActive() {
+        if (mostCluster) return MostClusterMap.isComposed();
         return platformSupported
             && com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
             && (connected || videoAvailable);
@@ -203,7 +239,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         return platformSupported
             && (connected || videoAvailable)
             && (com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
-                || (navActive && !useMostEncoderRate));
+                || (navActive && !mostCluster));
     }
 
     /** DisplayManagerMIB2High uses this to distinguish our serialized 72/80/81/74
@@ -216,12 +252,6 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         try { return fw != null && fw.framework() != null
             && fw.framework().getKombiType() != KOMBI_TYPE_G24; }
         catch (Throwable t) { return true; }  /* only an explicit G24 value disables the feature */
-    }
-
-    static boolean isFpkDirectLvds(FrameworkRef fw) {
-        try { return fw != null && fw.framework() != null
-            && fw.framework().getSysConst(SYSCONST_KOMBI_VARIANT) == KOMBI_KDK_VIA_DISPLAYABLES; }
-        catch (Throwable t) { return false; }
     }
 
     /* desiredCtx = target published by start()/stop(); currentCtx = what the worker last applied.
@@ -410,15 +440,17 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         boolean rgi;
         boolean rgiQueued;
         int overlaySeq;
+        refreshPlatform();
         synchronized (LOCK) {
             boolean sessionActive = connected || videoAvailable;
             ownClusterMap = com.luka.carplay.connectivity.CarPlaySettingsUi.isAltScreenEnabled()
                 && sessionActive;
             if (!sessionActive) {
                 desiredCtx = CTX_STOCK_CLUSTER;
-            } else if (useMostEncoderRate) {
-                /* MOST: only the first displayable reaches the cluster, so the maneuver/backing
-                 * planes of 80/82 cannot be shown; the phone's own turn card is in the map. */
+            } else if (mostCluster) {
+                /* MOST: 81 stands for "CarPlay's picture in the stock MAP view", 74 for stock's own.
+                 * Only the first displayable reaches the cluster, so 80/82 cannot be shown; the
+                 * phone's own turn card is in the map. */
                 desiredCtx = ownClusterMap ? CTX_CLUSTER_MAP : CTX_STOCK_CLUSTER;
             } else if (ownClusterMap) {
                 desiredCtx = navActive ? CTX_CLUSTER : CTX_CLUSTER_MAP;
@@ -430,7 +462,8 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             overlaySeq = ++mapOverlaySeq;
             LOCK.notifyAll();
         }
-        AltScreenNavStatusGate.setMapOverlayBlocked(ownClusterMap, overlaySeq);
+        AltScreenNavStatusGate.setMapOverlayBlocked(ownClusterMap && !mostCluster, overlaySeq);
+        publishSmartphoneNavigationHold();
         Log.i(TAG, "rgi send active=" + rgi + " reason=republish queued=" + rgiQueued);
     }
 
@@ -450,9 +483,9 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     }
 
     /** Our maneuver plane is on the cluster, so the phone may drop its own turn card and ETA.
-     *  Never on MOST: ctx 81 shows plane 99 alone, and the phone's card is the only one. */
+     *  Never on MOST: the view shows plane 99 alone, and the phone's card is the only one. */
     private static boolean rgiReplacesPhoneCardsLocked() {
-        return !useMostEncoderRate && (connected || videoAvailable) && (navActive || farHold);
+        return !mostCluster && (connected || videoAvailable) && (navActive || farHold);
     }
 
     /** Called under LOCK before publishing a new plane-99 target. No socket IO. */
@@ -468,6 +501,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
     static void applyRendererState(int epoch, boolean ready, boolean video) {
         synchronized (LOCK) {
             if (!connected || epoch == 0 || epoch != rendererEpoch) return;
+            if (ready && !rendererReady) rendererSerial++;
             rendererReady = ready;
             videoAvailable = platformSupported && video;
             LOCK.notifyAll();
@@ -496,7 +530,8 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         final int hideGen;
         boolean scheduleFallback = false;
         synchronized (LOCK) {
-            navHidePending = !active && navActive && ClusterLayerController.isKdkVisible();
+            /* A MOST cluster never reports a KDK hide. */
+            navHidePending = !mostCluster && !active && navActive && ClusterLayerController.isKdkVisible();
             navActive = active || navHidePending;
             hideGen = ++navHideGeneration;
             scheduleFallback = navHidePending;
@@ -573,7 +608,8 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             return true;
         }
         platformSupported = true;
-        useMostEncoderRate = !isFpkDirectLvds(fw);
+        platformFw = fw.framework();
+        refreshPlatform();
         enabled = true;
 
         IDisplayManager d = null;
@@ -630,9 +666,10 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
             }
             LOCK.notifyAll();
         }
-        AltScreenNavStatusGate.setMapOverlayBlocked(startOwnClusterMap, startOverlaySeq);
-        Log.i(TAG, "ready (DisplayManager acquired, ctx 81 pending renderer frame, mostRate="
-            + useMostEncoderRate + ")");
+        AltScreenNavStatusGate.setMapOverlayBlocked(startOwnClusterMap && !mostCluster, startOverlaySeq);
+        publishSmartphoneNavigationHold();
+        Log.i(TAG, "ready (DisplayManager acquired, ctx 81 pending renderer frame, most="
+            + mostCluster + ")");
         return true;
     }
 
@@ -696,16 +733,19 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         contextWriterThread = Thread.currentThread();
         while (true) {
             refreshClusterStyleFromStock("context-reconcile");
+            if (refreshPlatform()) republish();
             int target; IDisplayManager d; boolean reconcileOnly = false;
+            boolean most;
             synchronized (LOCK) {
                 /* Readiness gates only physical takeover of plane 99 (ctx 80/81). Ownership,
                  * input pinning and the stock NAVSD bypass remain active from session start.
                  * ctx 82 uses stock map 33 + maneuver 98 and does not depend on plane 99.
                  * A stop must still restore stock if the renderer never came up. */
-                while (dm == null || (needsPlane99Renderer(desiredCtx) && !rendererReady)) {
+                while (dm == null || (!mostCluster && needsPlane99Renderer(desiredCtx) && !rendererReady)) {
                     try { LOCK.wait(); } catch (InterruptedException e) { /* persistent worker */ }
                 }
-                if (desiredCtx == currentCtx) {
+                most = mostCluster;
+                if (!most && desiredCtx == currentCtx) {
                     try {
                         if (isCarPlayClusterCtx(desiredCtx))
                             LOCK.wait(CONTEXT_RECONCILE_MS);
@@ -717,6 +757,10 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                     reconcileOnly = true;
                 }
                 target = desiredCtx; d = dm;
+            }
+            if (most) {
+                mostStep(d);
+                continue;
             }
             if (reconcileOnly) {
                 int actual;
@@ -745,6 +789,108 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
         }
     }
 
+    /* ---- MOST cluster: compose or withdraw CarPlay's picture in the stock MAP view ---- */
+
+    /** One convergence step.  Every DisplayManager call runs on the HMI event thread, like stock's
+     *  own terminal-1 switches; this worker only decides, posts and waits. */
+    private void mostStep(IDisplayManager d) {
+        final boolean compose;
+        final int serial;
+        boolean settle;
+        synchronized (LOCK) {
+            boolean want = desiredCtx == CTX_CLUSTER_MAP && rendererReady;
+            boolean composed = MostClusterMap.isComposed();
+            serial = rendererSerial;
+            if (!mostReapply && want == composed && (!want || serial == composedSerial)) {
+                currentCtx = composed ? CTX_CLUSTER_MAP : CTX_STOCK_CLUSTER;
+                clusterActive = composed;
+                try {
+                    if (connected || videoAvailable) LOCK.wait(CONTEXT_RECONCILE_MS);
+                    else LOCK.wait();
+                } catch (InterruptedException e) { /* persistent worker */ }
+                return;
+            }
+            /* A new window 99 is picked up only by a real context change: withdraw first. */
+            compose = !composed && !mostReapply;
+            settle = want && !compose;
+        }
+        int rate = compose ? mostClusterFps() : CLUSTER_FPS;
+        if (!runMostPass(d, compose, serial, rate)) pause(MOST_PASS_TIMEOUT_MS);
+        else if (settle) pause(BOUNCE_SLEEP_MS);
+    }
+
+    private static void pause(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { /* persistent worker */ }
+    }
+
+    /** Post one pass and wait for it.  False when it failed or could not be posted; a pass still
+     *  queued after the timeout is harmless, it re-checks the state it finds. */
+    private boolean runMostPass(final IDisplayManager d, final boolean compose, final int serial, final int rate) {
+        if (!(d instanceof MostClusterMap.Owner)) {
+            Log.w(TAG, "MOST: display manager has no substitution seam");
+            return false;
+        }
+        final MostClusterMap.Owner owner = (MostClusterMap.Owner) d;
+        int before;
+        synchronized (LOCK) { before = mostPasses; mostPassFailed = false; }
+        try {
+            owner.runOnHmiThread(new Runnable() {
+                public void run() { mostPass(d, owner, compose, serial, rate); }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "MOST: HMI post failed: " + t);
+            return false;
+        }
+        synchronized (LOCK) {
+            long deadline = System.currentTimeMillis() + MOST_PASS_TIMEOUT_MS;
+            while (mostPasses == before) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0L || left > MOST_PASS_TIMEOUT_MS) break;   /* also a clock step */
+                try { LOCK.wait(left); } catch (InterruptedException e) { /* persistent worker */ }
+            }
+            return !mostPassFailed;
+        }
+    }
+
+    /** HMI event thread. */
+    private void mostPass(IDisplayManager d, MostClusterMap.Owner owner, boolean compose, int serial, int rate) {
+        boolean failed = false;
+        try {
+            synchronized (LOCK) {
+                if (dm != d || !mostCluster) return;
+                if (compose && (mostReapply || desiredCtx != CTX_CLUSTER_MAP || !rendererReady
+                        || serial != rendererSerial || MostClusterMap.isComposed())) return;
+            }
+            if (compose) {
+                /* The stock DisplayManager caches opacity 100 for every displayable from boot and
+                 * drops an equal write: 0 first makes the 100 reach the display service. */
+                d.setOpacity(DISPLAYABLE_CARPLAY_MAP, TERMINAL_CLUSTER, 0);
+                d.setOpacity(DISPLAYABLE_CARPLAY_MAP, TERMINAL_CLUSTER, 100);
+                MostClusterMap.compose(rate);
+            } else {
+                MostClusterMap.release();
+            }
+            owner.reapplyCluster();
+            synchronized (LOCK) {
+                if (compose) composedSerial = serial;
+                else mostReapply = false;
+            }
+            Log.w(TAG, compose ? "MOST: CarPlay map composed in the stock MAP view (rate " + rate + ")"
+                               : "MOST: stock map restored");
+        } catch (Throwable t) {
+            failed = true;
+            MostClusterMap.release();
+            synchronized (LOCK) { mostReapply = true; }
+            Log.w(TAG, "MOST: " + (compose ? "compose" : "restore") + " failed: " + t);
+        } finally {
+            synchronized (LOCK) {
+                mostPassFailed = failed;
+                mostPasses++;
+                LOCK.notifyAll();
+            }
+        }
+    }
+
     /** Perform ONE context switch (bounce + settle + select).  Only this thread ever writes the DM,
      *  so there is no cross-worker race; the loop re-runs if desiredCtx changed during the settle.
      *  Lifecycle/readiness may change during target IPC. Recheck after the write before publishing
@@ -756,7 +902,7 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                 int from;
                 synchronized (LOCK) { from = currentCtx; }
                 boolean needPlane99 = needsPlane99Renderer(ctx);
-                /* Bounce ONLY when the MOST encoder was off or changing map producer —
+                /* Bounce ONLY when changing map producer —
                  * Between our plane-99 contexts (80<->81) the encoder is already running on the cluster and
                  * both share plane 99 — a direct switchContext just recomposes the extra planes (98/101/
                  * 102), no re-point needed.  Likewise between stock 74 and 82 both share stock map 33. */
@@ -789,43 +935,10 @@ public final class AltScreenModule implements Module, CarplayBus.Listener {
                         Log.i(TAG, "switch(" + ctx + ") superseded at write → " + desiredCtx);
                 }
                 if (stillValid) {
-                    if (useMostEncoderRate) {
-                        d.setUpdateRate(TERMINAL_CLUSTER, mostClusterFps());
-                    }
                     com.luka.carplay.cluster.ClusterLayerController.reapply();
                 }
             } else {
-                /* Only non-FPK (MOST) clusters drive videoencoderservice via setUpdateRate().
-                 * On direct-LVDS FPK (sysConst(541) == 2), DisplayManager.switchContext alone
-                 * switches the hardware planes and setUpdateRate() must stay untouched so the
-                 * unused MOST encoder never wakes and storms videoCore/isoTX2. */
-                if (useMostEncoderRate) {
-                    /* Hand back what stock last asked for (recorded while it was blocked).  Stock
-                     * writes already pass through here, and each is recorded before it is applied:
-                     * if the record moved while we wrote, ours may have landed last, so repeat. */
-                    int stockCtx;
-                    int stockRate;
-                    int attempts = 0;
-                    boolean moved;
-                    do {
-                        stockCtx = physicalStockContext();
-                        stockRate = stockClusterRate;
-                        d.setUpdateRate(TERMINAL_CLUSTER, 0);
-                        try {
-                            d.switchContext(stockCtx, TERMINAL_CLUSTER, null);
-                        } finally {
-                            d.setUpdateRate(TERMINAL_CLUSTER, stockRate);
-                        }
-                        moved = stockCtx != physicalStockContext() || stockRate != stockClusterRate;
-                        synchronized (LOCK) {
-                            if (dm != d || desiredCtx != ctx) moved = false;   /* the loop re-runs */
-                        }
-                    } while (moved && ++attempts < MOST_RELEASE_ATTEMPTS);
-                    if (stockCtx != CTX_STOCK_CLUSTER)
-                        Log.i(TAG, "MOST release -> stock ctx " + stockCtx + " rate " + stockRate);
-                } else {
-                    d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
-                }
+                d.switchContext(CTX_STOCK_CLUSTER, TERMINAL_CLUSTER, null);
                 synchronized (LOCK) {
                     if (dm == d) currentCtx = (desiredCtx == ctx) ? ctx : -1;
                     clusterActive = false;

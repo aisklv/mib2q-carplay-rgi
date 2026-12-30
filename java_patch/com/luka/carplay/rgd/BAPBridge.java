@@ -825,14 +825,15 @@ public class BAPBridge {
              */
             bapGuidanceOwned = true;
             appConnectorNavi.updateRGStatus(1);                                      /* FctID 17 -> sync(0) */
-            appConnectorNavi.updateActiveRGType(ACTIVE_RGTYPE);                      /* FctID 39 */
+            int rgType = activeRGType(ACTIVE_RGTYPE);
+            appConnectorNavi.updateActiveRGType(rgType);                      /* FctID 39 */
 
             /* Sync(0) FctIDs: descriptor, distance, exitView */
             sendFollowStreet();                                                      /* FctID 23 */
             sendDistanceToManeuverRaw(0, false, 0);                                  /* FctID 18 */
             sendExitView();                                                          /* FctID 49 */
 
-            Log.i(TAG, "Started (rgType=" + ACTIVE_RGTYPE
+            Log.i(TAG, "Started (rgType=" + rgType
                 + ", cr=" + customRendererStarted + ")");
             bapSessionStarted = true;
             /* Keep the VC's empty "---" shell out while route text is pending.
@@ -854,6 +855,16 @@ public class BAPBridge {
         }
     }
 
+    /** ActiveRGType to send.  A MOST cluster takes it as the view to show, so there CarPlay repeats
+     *  the view stock has selected instead of sending the cluster away from its map. */
+    private int activeRGType(int virtualCockpitType) {
+        if (csRef != null && com.luka.carplay.core.AltScreenModule.isMostCluster()) {
+            try { return csRef.getStockActiveRGType(); }
+            catch (Throwable t) { Log.w(TAG, "stock ActiveRGType unavailable: " + t); }
+        }
+        return virtualCockpitType;
+    }
+
     /** Undo every externally visible stage of a partially completed onStart().  CarPlayApp and
      * RouteGuidance are allowed to retry, so leaving RGStatus=1, gfxAvailable, or a half-owned
      * renderer here would make the retry non-idempotent.  The session-long native-RG gate remains
@@ -861,7 +872,7 @@ public class BAPBridge {
     private void rollbackFailedStart() {
         clearPositionScroll();
         try { appConnectorNavi.updateRGStatus(0); } catch (Throwable t) { }
-        try { appConnectorNavi.updateActiveRGType(0); } catch (Throwable t) { }
+        try { appConnectorNavi.updateActiveRGType(activeRGType(0)); } catch (Throwable t) { }
         try { sendNoSymbol(); } catch (Throwable t) { }
         try { sendDistanceToManeuverRaw(0, false, 0); } catch (Throwable t) { }
         try { sendExitView(); } catch (Throwable t) { }
@@ -958,7 +969,7 @@ public class BAPBridge {
             if (hadBap) {
                 try { appConnectorNavi.updateRGStatus(0); }
                 catch (Throwable t) { Log.w(TAG, "onShutdown: RGStatus clear failed: " + t); }
-                try { appConnectorNavi.updateActiveRGType(0); }
+                try { appConnectorNavi.updateActiveRGType(activeRGType(0)); }
                 catch (Throwable t) { Log.w(TAG, "onShutdown: ActiveRGType clear failed: " + t); }
                 try { sendNoSymbol(); }
                 catch (Throwable t) { Log.w(TAG, "onShutdown: descriptor clear failed: " + t); }

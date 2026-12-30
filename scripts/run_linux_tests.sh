@@ -16,7 +16,7 @@ MOUNTS=(-v "$ROOT:/w/Projects/repo")
 docker run --rm "${MOUNTS[@]}" -w /w/Projects/repo debian:bookworm-slim bash -c '
     set -e
     apt-get update -qq > /dev/null
-    apt-get install -y -qq --no-install-recommends mksh gawk clang libclang-rt-14-dev libc6-dev zlib1g-dev python3 perl > /dev/null 2>&1
+    apt-get install -y -qq --no-install-recommends mksh gawk clang libclang-rt-14-dev libc6-dev zlib1g-dev libssl-dev openssl libopus-dev binutils python3 perl > /dev/null 2>&1
     # /bin/sh is a Korn shell as on the unit (dash lacks 16#NN arithmetic); cc is clang
     # (gcc 12 -Werror trips on a maybe-uninitialized false positive in tests/media_route_test.c)
     ln -sf mksh /usr/bin/sh; ln -sf /usr/bin/clang /usr/local/bin/cc

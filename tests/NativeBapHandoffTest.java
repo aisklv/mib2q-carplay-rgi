@@ -166,9 +166,27 @@ public final class NativeBapHandoffTest {
         f.jobs.drain();check("native-road".equals(f.sink.road),"real bridge did not return text ownership");
         check(!f.sink.calls.contains("updateRGStatus"),"real bridge opened route gate before disconnect");
     }
+    /** A MOST cluster takes ActiveRGType as the view to show: it passes while CarPlay holds the
+     * route group, and nothing else of that group does. */
+    static void mostViewType()throws Exception {
+        Fixture f=new Fixture();
+        f.jobs.navigationThread=true;
+        try {
+            f.gate().updateActiveRGType(1);
+            check(!f.sink.calls.contains("updateActiveRGType"),"Virtual Cockpit leaked the stock view type");
+            field(AltScreenModule.class,"mostCluster").setBoolean(null,true);
+            f.sink.calls.clear();
+            f.gate().updateActiveRGType(3);f.gate().updateRGStatus(1);
+            check(f.sink.calls.contains("updateActiveRGType"),"MOST view choice did not reach the cluster");
+            check(!f.sink.calls.contains("updateRGStatus"),"MOST opened the whole route group");
+        } finally {
+            f.jobs.navigationThread=false;
+            field(AltScreenModule.class,"mostCluster").setBoolean(null,false);
+        }
+    }
     public static void main(String[] args)throws Exception {
         Log.setLevel(-1);
-        try{lifecycle();replacement();retryAfterDisconnect();dispatcherUnavailable();bootstrapFailure();wrapperRecovery();bridgeCleanupOrder();}
+        try{lifecycle();replacement();retryAfterDisconnect();dispatcherUnavailable();bootstrapFailure();wrapperRecovery();bridgeCleanupOrder();mostViewType();}
         finally{reset();}
         System.out.println("NativeBapHandoffTest: PASS ("+checks+" checks)");
     }

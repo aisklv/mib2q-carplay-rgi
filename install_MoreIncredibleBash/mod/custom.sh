@@ -456,6 +456,8 @@ gate_cluster() {
         fi
         if [ -n "$size" ]; then
             echo "  Cluster: Top-Kombi over MOST, map window $size (from the $from) -> CLUSTER_KIND=most"
+            # The dials cover about 150 px on each side of this window.
+            [ -z "$safe" ] && [ "$size" = 800x298 ] && safe=150,0,500,278
         else
             echo "  WARN Cluster: Top-Kombi over MOST, but the map window size is unknown."
             echo "       CarPlay's cluster map would arrive in the wrong shape. Show the stock"

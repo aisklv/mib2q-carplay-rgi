@@ -61,6 +61,7 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
     private static final int MODEL_BARGRAPH            = 65;   // approach bargraph choice (FctID 18)
 
     /* MetricsModel status (Util.setModelStatus/setStatus): 1 = valid/shown, 3 = invalid/hidden. */
+    private static final int MODEL_VIEW_MODE           = 67;   // ClusterViewMode: 0 compass, 1 RGI, 2 KDK, 3 map
     private static final int MODEL_STATUS_VALID   = 1;
     private static final int MODEL_STATUS_INVALID = 3;
 
@@ -618,7 +619,18 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
         this.clusterViewMode.setRGIValid(flag1);
     }
 
+    private String lastViewTrace;
+
     public void refreshViewMode(int i) {
+        /* MOST car-test trace: stock's view decision and its inputs, one line per change. */
+        if (com.luka.carplay.core.AltScreenModule.isMostCluster()
+                && com.luka.carplay.core.AltScreenModule.isConnected()) {
+            String state = i + " {" + String.valueOf(this.clusterViewMode).replace('\n', ' ').trim() + "}";
+            if (!state.equals(this.lastViewTrace)) {
+                this.lastViewTrace = state;
+                com.luka.carplay.framework.Log.w("ClusterView", "stock view mode " + state);
+            }
+        }
         this.combiBAPListener.setViewMode(i);
     }
 
@@ -1077,8 +1089,38 @@ public class ClusterService implements NaviMoKoKDKConstants, PowerEventListener 
         this.mapScaleTimer.cancel();
     }
 
+    /* "Navigation runs on the smartphone" (GALHandler).  Stock answers it by putting the cluster on
+     * compass, so on a MOST cluster it is recorded and held while CarPlay's map or guidance is on. */
+    private final Object galLock = new Object();
+    private boolean galState;
+    private boolean galApplied;
+
     public void updateGALState(boolean flag) {
-        this.combiBAPListener.setGALState(flag);
+        synchronized (this.galLock) {
+            this.galState = flag;
+            this.galApplied = flag && !com.luka.carplay.core.AltScreenModule.holdsSmartphoneNavigation();
+            this.combiBAPListener.setGALState(this.galApplied);
+        }
+    }
+
+    public void refreshSmartphoneNavigation() {
+        synchronized (this.galLock) {
+            boolean apply = this.galState && !com.luka.carplay.core.AltScreenModule.holdsSmartphoneNavigation();
+            if (apply == this.galApplied) return;
+            this.galApplied = apply;
+            this.combiBAPListener.setGALState(apply);
+        }
+    }
+
+    /** The BAP ActiveRGType (FctID 39) of stock's current view on a MOST cluster, as
+     *  CombiBAPListener.setViewMode maps it: COMPASS 2, RGI 0, KDK 1, MAP 3. */
+    public int getStockActiveRGType() {
+        switch (this.env.getChoiceModel(MODEL_VIEW_MODE).getValue()) {
+            case 1:  return 0;
+            case 2:  return 1;
+            case 3:  return 3;
+            default: return 2;
+        }
     }
 
     public void updateOnlineConnectionState(boolean flag) {

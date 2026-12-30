@@ -905,7 +905,7 @@ public final class ManeuverFieldArrivalTest {
         Log.setLevel(-1);
         /* Route context 80 (maneuver over the CarPlay map) is the FPK/Virtual Cockpit composition;
          * AltScreenModule.start() derives this from sysConst(541), which no fixture here runs. */
-        set(null, AltScreenModule.class, "useMostEncoderRate", Boolean.FALSE);
+        set(null, AltScreenModule.class, "mostCluster", Boolean.FALSE);
         sourceStacks();
         missingJunction();
         farStraightTransition();

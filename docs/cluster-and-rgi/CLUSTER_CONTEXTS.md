@@ -16,7 +16,7 @@ The Audi cluster (LVDS2, terminal 1, 1440×542 visible) composites a set of disp
 
 Displayables: `98` is our `maneuver_render` window (Software, 328×181), `99` is the `altscreen_render` CarPlay plane, `101`/`102` are the stock 987 KDK Image backings, `20` is the stock KDK maneuver, and `33` is the stock cluster map. `[code]` (`java_patch/com/luka/carplay/cluster/ClusterLayerController.java:8-10`, `maneuver_render/protocol.h:108`)
 
-On a Top-Kombi (map over MOST, `sysConst(541) != 2`) the same ids hold other compositions, because `videoencoderservice` captures only a context's first displayable and 101/102 are never created there: `80 = 81 = {99}`, `82 = {33}`. `AltScreenModule` stays in 81 with or without guidance, never tells the hook that our maneuver replaces the phone's turn card (`CMD_ALT_RGI` stays 0), runs the encoder at stock's 10 fps (car-trial override: `/mnt/persist/carplay/cluster_fps`, 1–30, read at each takeover), holds stock `setUpdateRate` writes off while it owns the cluster, and on release restores the last stock context and rate (fallback 72 at 10 fps) instead of 74. Not car-tested; see [Top-Kombi over MOST](TOP_KOMBI_MOST.md). `[code]` (`DisplayManagerMIB2High.defineContexts`, `.setUpdateRate`; `AltScreenModule.republish`, `.applySwitch`)
+On a Top-Kombi (map over MOST, `sysConst(541) != 2`) the same ids hold other compositions, because `videoencoderservice` captures only a context's first displayable and 101/102 are never created there: `80 = 81 = {99}`, `82 = {33}`. Only 81 is used there. Stock keeps terminal 1, and while CarPlay's map is composed its map contexts 72 and 76 are sent as 81; every other context and the encoder rate stay stock's (`MostClusterMap`). `CMD_ALT_RGI` stays 0. The rest of this page describes the Virtual Cockpit. Not car-tested; see [Top-Kombi over MOST](TOP_KOMBI_MOST.md). `[code]` (`DisplayManagerMIB2High.defineContexts`, `.switchContext`; `AltScreenModule.mostStep`)
 
 On G24 (`kombiType == 4`) there is no ctx 80/81. `AltScreenModule.start()` disables itself there. `[code]` (`java_patch/com/luka/carplay/core/AltScreenModule.java:119-122`, `:386-390`)
 
@@ -48,7 +48,7 @@ Two traps live here:
 
 ## ⚙️ The single-writer state machine
 
-`AltScreenModule` has one persistent worker thread. It is the only caller of `DisplayManager.switchContext` and `setUpdateRate` for terminal 1. `republish()` recomputes `desiredCtx`, and the worker converges `currentCtx` to it. `[code]` (`AltScreenModule.java:18-21`, `:125-132`, `:301-316`) Two writers of the cluster context were the original cause of the black cluster, the 30 s hang, and the View button reverting to stock. `[car]`
+`AltScreenModule` has one persistent worker thread. On a Virtual Cockpit it is the only caller of `DisplayManager.switchContext` for terminal 1. `republish()` recomputes `desiredCtx`, and the worker converges `currentCtx` to it. `[code]` (`AltScreenModule.java:18-21`, `:125-132`, `:301-316`) Two writers of the cluster context were the original cause of the black cluster, the 30 s hang, and the View button reverting to stock. `[car]`
 
 Stock writes are also blocked at the DM. While CarPlay owns terminal 1, `DisplayManagerMIB2High.switchContext` drops any cluster write that does not come from the worker thread. `[code]` (`DisplayManagerMIB2High.java:300-316`)
 
@@ -86,10 +86,10 @@ Ctx 81 (map via plane 99) is drawn even when not navigating. The CarPlay cluster
 
 The worker enters ctx 80/81 by a direct `switchContext`, not through the stock view-mode chain. On this unit the view-mode chain does nothing: the cluster map is FPK, so `ClusterViewMode.refreshViewMode` returns early. `[car]`, `[code]` (comment at `java_patch/com/luka/carplay/rgd/BAPBridge.java:2276`)
 
-- Coming from a non-CarPlay context, the worker first bounces through ctx 72, waits 180 ms, and then switches. Between 80 and 81 it switches directly, without the bounce. After the switch it sets the terminal to 30 fps. `[code]` (`AltScreenModule.java:47-50`, `:560-584`)
-- On disconnect the worker sets 0 fps, switches to 74, and restores 30 fps. `[code]` (`AltScreenModule.java:585-599`)
+- Coming from a non-CarPlay context, the worker first bounces through ctx 72, waits 180 ms, and then switches. Between 80 and 81 it switches directly, without the bounce. It never calls `setUpdateRate`: that would wake the unused MOST encoder. `[code]` (`AltScreenModule.java:47-50`, `:560-584`)
+- On disconnect the worker switches to 74. `[code]` (`AltScreenModule.java:585-599`)
 - `DisplayManagerMIB2High.switchContext` normally remaps a stock context to its KDK twin (`addKDKToContext`) while `visibleKDKs[term] == 20`. Our contexts skip that remap (`ctx < FIRST_CARPLAY_CONTEXT`). Otherwise `switchContext(80)` would fall through to 73. `getMappedInternalContext` is identity. `[code]` (`DisplayManagerMIB2High.java:36`, `:53-55`, `:318-325`)
-- View-button pin: `CombiMapController.switchToTargetContext` returns early while `AltScreenModule.isConnected()`. `[code]` (`CombiMapController.java:345-356`)
+- View-button pin: `CombiMapController.switchToTargetContext` returns early while `AltScreenModule.ownsClusterContext()`. `[code]` (`CombiMapController.java:345-356`)
 
 ## ⚠️ The altScreen advert is on in production
 

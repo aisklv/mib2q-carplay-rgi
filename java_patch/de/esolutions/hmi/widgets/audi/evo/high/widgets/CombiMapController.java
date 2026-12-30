@@ -266,7 +266,7 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
         }
 
         if (!(this.kombiTerminal == CLUSTER_TERMINAL
-                && com.luka.carplay.core.AltScreenModule.isConnected()
+                && com.luka.carplay.core.AltScreenModule.ownsClusterContext()
                 && com.luka.carplay.core.AltScreenModule.isNavActive())) {
             this.positionKdkBackgrounds(dm, layout);
             dm.setOpacity(visibleBg, this.kombiTerminal, visibleBgOpacity);
@@ -358,17 +358,17 @@ public class CombiMapController extends DisplayControllerEvo implements NaviMoKo
     }
 
     public void switchToTargetContext() {
-        /* CarPlay cluster pin: while CarPlay owns the cluster (AltScreenModule.isConnected()), do NOT
+        /* CarPlay cluster pin: while CarPlay owns the cluster (AltScreenModule.ownsClusterContext()), do NOT
          * switch terminal 1 to the stock kombi map.  On FPK the View button drives a model update ->
          * this controller -> switchContext(<stock map>), which is what pulled the cluster off ctx 80
-         * ("View -> stock map").  Pin on isConnected() (true for the whole session from start()), NOT
+         * ("View -> stock map").  Pin on ownership intent (true for the whole session from start()), NOT
          * clusterActive (set only after the first switch settles) — else a View press during the first
-         * ~180ms switch slips the pin and strands the cluster on the stock map.  isConnected() clears
-         * on disconnect, so the stock map returns then. */
-        if (this.kombiTerminal == CLUSTER_TERMINAL && com.luka.carplay.core.AltScreenModule.isConnected()) {
+         * ~180ms switch slips the pin and strands the cluster on the stock map.  It clears on
+         * disconnect, so the stock map returns then.  Never on a MOST cluster: stock switches there. */
+        if (this.kombiTerminal == CLUSTER_TERMINAL && com.luka.carplay.core.AltScreenModule.ownsClusterContext()) {
             logDisplay.log(10000000, "CombiMapController#switchToTargetContext SKIPPED — CarPlay owns cluster (ctx 80)");
-            /* The request never reaches DisplayManagerMIB2High, so record it here: a MOST release
-             * restores the last stock context. */
+            /* The request never reaches DisplayManagerMIB2High, so record it here: when the
+             * cluster turns out to be MOST after all, the last stock request is re-issued. */
             int blocked = this.getTargetContextID();
             if (this.isMapContext(blocked)) {
                 com.luka.carplay.core.AltScreenModule.noteStockClusterContext(blocked);

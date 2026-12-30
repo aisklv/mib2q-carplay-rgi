@@ -10,7 +10,7 @@ import java.io.PrintStream;
 import org.dsi.ifc.displaymanagement.DisplayContext;
 import org.dsi.ifc.global.ResourceLocator;
 
-public class DisplayManagerMIB2High extends DisplayManager implements IDisplayListener, IDisplayManagerKombiControl {
+public class DisplayManagerMIB2High extends DisplayManager implements IDisplayListener, IDisplayManagerKombiControl, com.luka.carplay.cluster.MostClusterMap.Owner {
     private static final boolean SHOW_DM_INFO = Boolean.getBoolean("showDisplayManagerInfo");
     /** Per-terminal id of the currently-visible KDK maneuver (DISPLAYABLE_KDK), or -1 if none. */
     int[] visibleKDKs = new int[8];
@@ -45,6 +45,11 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
     private static final int DC_SIZE_G24 = 158;   // stock + the +79 KDK-hoisted variants
     private static final int G24_KDK_CTX_OFFSET = 79;
     private int lastBlockedCarPlayContext = -1;
+    /* Stock's last terminal-1 listener and rate (MOST substitution, reapplyCluster). */
+    private IDisplayListener lastClusterListener;
+    private volatile int requestedClusterRate = -1;
+    private volatile int sentClusterRate = -1;
+    private int tracedClusterRequest = -1;
 
     public DisplayManagerMIB2High(IFrameworkAccess iframeworkaccess) {
         super(iframeworkaccess);
@@ -191,8 +196,9 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
          * Top-Kombi (map over MOST, sysConst(541) != 2): videoencoderservice captures only the FIRST
          * displayable of the active context (preContextSwitchHook -> setActiveDisplayable), and the
          * 101/102 backings are never created there.  So every CarPlay context starts with the plane it
-         * must show: 80 and 81 are the CarPlay map alone, 82 the stock map alone.  AltScreenModule
-         * never selects 80/82 on MOST; they are defined so a stray switch still shows a map. */
+         * must show: 80 and 81 are the CarPlay map alone, 82 the stock map alone.  Only 81 is used there,
+         * in place of stock's map context (MostClusterMap).  sysConst(541) can still read 2 this early on
+         * a MOST car; 81 is the same in both branches, so that does not matter. */
         if (this.framework.getKombiType() != KOMBI_TYPE_G24) {
             if (this.framework.getSysConst(SYSCONST_KOMBI_VARIANT) == KOMBI_KDK_VIA_DISPLAYABLES) {
                 this.dc[CTX_CARPLAY_NAV] = new DisplayContext(CTX_CARPLAY_NAV, new int[]{98, 101, 102, 99});
@@ -213,7 +219,7 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
          * nobody created, and the cluster keeps showing the stock KDK maneuver (displayable 20).
          * WARN level on purpose: this has to reach /tmp/carplay_java.log without carplay_verbose. */
         com.luka.carplay.framework.Log.w("DisplayManager",
-            "cluster platform: kombiType=" + this.framework.getKombiType()
+            "cluster platform at boot: kombiType=" + this.framework.getKombiType()
             + " sysConst(541)=" + this.framework.getSysConst(SYSCONST_KOMBI_VARIANT)
             + " carplayCtx=" + (this.framework.getKombiType() != KOMBI_TYPE_G24 && this.dc[CTX_CARPLAY_NAV] != null)
             + " path=" + (this.framework.getKombiType() == KOMBI_TYPE_G24 ? "g24"
@@ -331,14 +337,26 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
          * CombiMapController.  While CarPlay owns terminal 1, accept physical context writes only
          * from AltScreenModule's one serialized worker.  The logical FwHMI main-context still
          * changes normally and RouteGuidance uses it to choose ctx80 vs ctx81.
-         * Every stock request is still recorded: on MOST the release restores the last one. */
-        if (terminal == CLUSTER_TERMINAL
-                && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
+         * On a MOST cluster stock keeps every write; only the picture of its map context changes. */
+        boolean stockCluster = terminal == CLUSTER_TERMINAL
+            && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread();
+        boolean most = stockCluster && com.luka.carplay.core.AltScreenModule.isMostCluster();
+        if (stockCluster) {
+            if (listener instanceof StockContextReporter) {
+                /* Stock's buffered-switch replay hands back the listener it holds: undo the
+                 * substitution so this is stock's original request again. */
+                StockContextReporter reporter = (StockContextReporter) listener;
+                if (ctx == reporter.composed) ctx = reporter.requested;
+                listener = reporter.stock;
+            }
+            if (most && ctx >= FIRST_CARPLAY_CONTEXT) {
+                /* Stock re-issues getCurrentContextID(1) (setKDKVisible) and reads our context. */
+                ctx = this.stockClusterRequest();
+            }
             com.luka.carplay.core.AltScreenModule.noteStockClusterContext(ctx);
+            lastClusterListener = listener;
         }
-        if (terminal == CLUSTER_TERMINAL
-                && com.luka.carplay.core.AltScreenModule.isConnected()
-                && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
+        if (stockCluster && com.luka.carplay.core.AltScreenModule.ownsClusterContext()) {
             if (lastBlockedCarPlayContext != ctx) {
                 lastBlockedCarPlayContext = ctx;
                 this.log.log(1000000,
@@ -358,6 +376,18 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
         if (this.visibleKDKs[terminal] == DISPLAYABLE_KDK && ctx < FIRST_CARPLAY_CONTEXT) {
             ctx = this.addKDKToContext(ctx);
         }
+        if (most) {
+            int composed = com.luka.carplay.cluster.MostClusterMap.substituteContext(ctx);
+            if (tracedClusterRequest != ctx && com.luka.carplay.core.AltScreenModule.isConnected()) {
+                tracedClusterRequest = ctx;
+                com.luka.carplay.framework.Log.w("DisplayManager",
+                    "MOST: stock cluster context " + ctx + " -> " + composed);
+            }
+            if (composed != ctx) {
+                if (listener != null) listener = new StockContextReporter(listener, composed, ctx);
+                ctx = composed;
+            }
+        }
 
         super.switchContext(ctx, terminal, listener);
         if (SHOW_DM_INFO && this.getCurrentContextID(terminal) > -1) {
@@ -366,20 +396,60 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
         }
     }
 
-    /** Stock CombiMapController sets the MOST encoder rate on every navigation model update
-     *  (10 / 1 / 0 fps).  While CarPlay's map owns a MOST cluster, that would slow or stop the
-     *  CarPlay picture, so stock writes are recorded and dropped; AltScreenModule's worker restores
-     *  the last one on release.  FPK and G24 pass straight through, as before. */
-    public void setUpdateRate(int terminal, int rate) {
-        if (terminal == CLUSTER_TERMINAL
-                && !com.luka.carplay.core.AltScreenModule.isClusterContextWriterThread()) {
-            com.luka.carplay.core.AltScreenModule.noteStockClusterRate(rate);
-            if (com.luka.carplay.core.AltScreenModule.ownsMostClusterRate()) {
-                this.log.log(1000000,
-                    "DisplayManager#setUpdateRate blocked stock rate %1 while CarPlay owns terminal %2 ",
-                    rate, terminal);
-                return;
+    /** Tells stock's listener the context stock asked for, never the substituted one.  The display
+     *  service can confirm a custom context as its remainder modulo 79. */
+    private static final class StockContextReporter implements IDisplayListener {
+        final IDisplayListener stock;
+        final int composed;
+        final int requested;
+
+        StockContextReporter(IDisplayListener stock, int composed, int requested) {
+            this.stock = stock;
+            this.composed = composed;
+            this.requested = requested;
+        }
+
+        public void activeContext(int ctx, int terminal) {
+            if (ctx == composed || ctx == composed % G24_KDK_CTX_OFFSET) ctx = requested;
+            stock.activeContext(ctx, terminal);
+        }
+    }
+
+    /** Stock's last terminal-1 context; its map while none is known. */
+    private int stockClusterRequest() {
+        int ctx = com.luka.carplay.core.AltScreenModule.lastStockClusterContext();
+        return ctx >= 0 ? ctx : CTX_MAP;
+    }
+
+    /* ---- MostClusterMap.Owner ---- */
+
+    public void runOnHmiThread(Runnable work) {
+        this.framework.getHMIService().getEventDispatcher().postEvent(
+            new de.audi.atip.hmi.event.RunnableEvent(false, work));
+    }
+
+    public void reapplyCluster() {
+        synchronized (this) {
+            /* Nothing to do while stock has not used the cluster and we have not touched it. */
+            if (com.luka.carplay.core.AltScreenModule.lastStockClusterContext() >= 0
+                    || this.getCurrentContextID(CLUSTER_TERMINAL) >= FIRST_CARPLAY_CONTEXT) {
+                this.switchContext(this.stockClusterRequest(), CLUSTER_TERMINAL, lastClusterListener);
             }
+        }
+        int requested = requestedClusterRate;
+        if (requested >= 0
+                && com.luka.carplay.cluster.MostClusterMap.substituteRate(requested) != sentClusterRate) {
+            this.setUpdateRate(CLUSTER_TERMINAL, requested);
+        }
+    }
+
+    /** Stock CombiMapController sets the encoder rate on every map model update of a MOST cluster
+     *  (10 / 1 / 0 fps).  Only its full rate may be replaced, by the cluster_fps test value. */
+    public void setUpdateRate(int terminal, int rate) {
+        if (terminal == CLUSTER_TERMINAL) {
+            requestedClusterRate = rate;
+            rate = com.luka.carplay.cluster.MostClusterMap.substituteRate(rate);
+            sentClusterRate = rate;
         }
         super.setUpdateRate(terminal, rate);
     }

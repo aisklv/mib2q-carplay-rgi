@@ -112,7 +112,8 @@ Implementation rules to preserve when changing MHI2Q CarPlay. Detailed derivatio
 
 - DisplayManager id 103 is NOT creatable — reuse stock backings 101/102.
 - Don't switch the altScreen advert off to fix a cluster flap — production ships it ON.
-- `AltScreenModule` is the single cluster-context writer; the stock view-mode chain is dead on FPK.
+- On FPK `AltScreenModule` is the single cluster-context writer; the stock view-mode chain is dead there.
+- On a MOST cluster stock is the writer: replace 72/76 with 81, never block or issue its switches. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - `setActiveDisplayable` / encoder re-point fires only on a context CHANGE.
 - On a MOST cluster the encoder shows only a context's FIRST displayable — keep 99 first, never 98/101/102. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - KSS rejects MOST InfoStates=6 — patch KSSApplication @0x108F42C, or use the LVDS-map path.

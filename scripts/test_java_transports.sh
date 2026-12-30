@@ -203,8 +203,9 @@ JAVAC -encoding UTF-8 \
     -cp "$PROJECT_DIR/build/carplay_hook.jar:$STOCK_JAR" \
     -d "$TEST_DIR/nav-init" \
     "$PROJECT_DIR/tests/AltScreenStartupTest.java" \
-    "$PROJECT_DIR/tests/AltScreenContextRaceTest.java"
-for scenario in cold warm stop bounce-loss fpk-no-rate most-fallback most-recorded most-release-race most-fps-file most-fps-bad; do
+    "$PROJECT_DIR/tests/AltScreenContextRaceTest.java" \
+    "$PROJECT_DIR/tests/MostClusterMapTest.java"
+for scenario in cold warm stop bounce-loss; do
     JAVA \
         -cp "$TEST_DIR/nav-init:$PROJECT_DIR/build/carplay_hook.jar:$STOCK_JAR" \
         com.luka.carplay.core.AltScreenStartupTest "$scenario"
@@ -219,11 +220,15 @@ for variant in us eu cn cn1301 cn1404 mu1177; do
         mu1177) patch=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     echo "Context regressions: $variant"
-    for scenario in stop change peer readiness reconnect direct target-error rate-error stock-error bounce-error drift; do
+    for scenario in stop change peer readiness reconnect direct target-error stock-error bounce-error drift; do
         JAVA \
             -cp "$TEST_DIR/nav-init:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock" \
             com.luka.carplay.core.AltScreenContextRaceTest "$scenario"
     done
+    # Top-Kombi over MOST: the real DisplayManagerMIB2High with a recording display service.
+    JAVA -Xverify:none \
+        -cp "$TEST_DIR/nav-init:$PROJECT_DIR/build/$patch:$PROJECT_DIR/java_stock/$stock" \
+        com.luka.carplay.core.MostClusterMapTest
 done
 # Real AltScreen module + control reader/writer; substitute only the socket.
 mkdir -p "$TEST_DIR/altctl"

@@ -92,17 +92,17 @@ for sh in $shells; do
     printf '\t33  \tSoftware\t800  x 298 \t\tDISPLAYABLE_KOMBI_MAP_VIEW              \n' > "$T/dm_out"
     cp "$T/gs_most" "$T/gs_out"
     run "$sh" none
-    expect "$sh" most 800x298 "" "" "P4212: dmdt gs MOST without a flag"
+    expect "$sh" most 800x298 150,0,500,278 "" "P4212: dmdt gs MOST without a flag"
     # The live display manager wins over the coding and a stale flag, in both directions.
     run "$sh" fpk
-    expect "$sh" most 800x298 "" "" "gs MOST over an FPK flag"
+    expect "$sh" most 800x298 150,0,500,278 "" "gs MOST over an FPK flag"
     cp "$T/gs_vc" "$T/gs_out"; echo 02010002010004000000 > "$T/coding"
     run "$sh" most
     expect "$sh" vc "" "" "" "gs LVDS2 over coding and flag"
     # dmdt lost its report: the coding byte, then the flag.
     rm -f "$T/gs_out"
     run "$sh" none
-    expect "$sh" most 800x298 "" "" "coding 02"
+    expect "$sh" most 800x298 150,0,500,278 "" "coding 02"
     echo 03010002010004000000 > "$T/coding"
     run "$sh" most
     expect "$sh" vc "" "" "" "coding 03"
@@ -124,7 +124,7 @@ for sh in $shells; do
     : > "$T/res/libdmdt_flush.so"
     printf '16  Software  1024 x 480  2  HMI\n33  Software  800 x 299  2  KOMBI_MAP_VIEW\n' > "$T/dm_out"
     run "$sh" most
-    expect "$sh" most 800x298 "" "" "display manager"
+    expect "$sh" most 800x298 150,0,500,278 "" "display manager"
     grep -q 'cluster_map_size.txt does not hold WxH' "$T/out" || fail "$sh" "garbage card file not warned"
     grep -qx "gd|$T/res/libdmdt_flush.so" "$T/dmdt.log" || fail "$sh" "dmdt gd without the flush shim: $(cat "$T/dmdt.log")"
     rm -f "$T/card/cluster_map_size.txt" "$T/res/libdmdt_flush.so"

@@ -69,7 +69,7 @@ run_install() {
     ( umask 000; CARPLAY_SAVE_WAIT=0 CARPLAY_MICROPYTHON=$MP E2P_READ="cat $T/er" \
         E2P_AMP_READ="${1:-echo 0x000000fc 02}" "$SH" "$T/mod/custom.sh" install ) > "$T/log" 2>&1
 }
-run_uninstall() { CARPLAY_SAVE_WAIT=0 CARPLAY_MICROPYTHON=$MP "$SH" "$T/umod/custom.sh" > "$T/log" 2>&1; }
+run_uninstall() { CARPLAY_SAVE_WAIT=0 E2P_READ="cat $T/er" CARPLAY_MICROPYTHON=$MP "$SH" "$T/umod/custom.sh" > "$T/log" 2>&1; }
 # the unit tree without volatile runtime state (tmp, logs)
 tree_sum() { (cd "$U" && find mnt sbin -type f ! -path '*/tmp/*' ! -name '*.log' -print0 | sort -z | xargs -0 shasum -a 256); }
 

@@ -8,7 +8,33 @@
 
 - Target car: Audi A4 B9 with an analog cluster and a colour display that shows the stock navigation map, `MHI2Q_ER_AUG22_P4212_MU1177`. That train is not in the installer's verified list (`install_MoreIncredibleBash/mod/custom.sh:1099`).
 - Waiting for three cluster dumps from that car (`clusterdump_MoreIncredibleBash`: nav map without a route, with a route, CarPlay by cable).
-- Done in code (plan steps 1–5, host-tested, not car-tested): MOST contexts, the 10 fps rate (file override), stock rate writes held off, the release to the last stock context and rate, the cluster geometry from `carplay.env`, and the installer gate that writes it. Step 6 (the `dmdt` shim) is in code too, built and packaged but not yet run on a unit; step 7 (dump additions) is done too. A card made from a release has the shim; with a plain copy of the repository folders `dmdt gd` at install may come back empty, so put the window size in `mod/cluster_map_size.txt` on the card. **[code]** for our tree, **[mcm]** for mib-cluster-map's tree and docs.
+- The first dump of that car is in: window 33 is 800×298, stock shows its map in ctx 72 on the `MOST` terminal, and there is no flag file. **[car]**
+- Current design (host-tested, not car-tested): stock keeps terminal 1 and CarPlay replaces only the picture of the MAP view. See the next section. **[code]**
+- The earlier design, where CarPlay owned terminal 1 for the whole session, is kept in the git branch `most-takeover` for comparison on a car.
+- **[code]** marks our tree, **[mcm]** mib-cluster-map's tree and docs.
+
+## 🗺️ Current design: only the map picture is replaced
+
+Stock still chooses the view (compass, arrows, map), the context and the encoder rate. `MostClusterMap` changes one thing: while CarPlay's map is composed, a stock request for ctx 72 `{33}` or 76 `{58}` reaches the display service as ctx 81 `{99}`. **[code]** (`java_patch/com/luka/carplay/cluster/MostClusterMap.java`, `DisplayManagerMIB2High.switchContext`)
+
+| Stock asks for | Cluster shows without CarPlay's map | With CarPlay's map composed |
+|---|---|---|
+| 72, 76 (MAP view) | stock map | CarPlay map (ctx 81) |
+| 73 (arrows view) | stock arrows | unchanged: stock arrows, which have content only during stock guidance |
+| 75 (blank) | blank | unchanged |
+
+- **When it is composed.** Maps on Cluster is on and `altscreen_render` has posted a frame. If the renderer stops, the setting is turned off or the phone disconnects, the stock map comes back. A new window 99 is withdrawn for 180 ms and composed again, because the encoder is re-pointed only by a context change.
+- **Threads.** `AltScreenModule`'s worker decides; every display call runs on the HMI event thread, where stock issues its own switches.
+- **What stock hears.** Its listener is told the context it asked for (72), never 81 or 81 % 79.
+- **Rate.** Stock's 1 and 0 are left alone. Its full rate 10 is replaced only by the trial file `/mnt/persist/carplay/cluster_fps` (1–30), read each time the map is composed.
+- **View choice.** `setGALState` ("navigation runs on the smartphone") makes stock put the cluster on compass, so it is held while CarPlay's map or guidance is on. `ActiveRGType` (FctID 39) repeats the view stock has selected instead of a fixed 0. The driver's view button therefore keeps working.
+- **Roller.** It zooms CarPlay's map only while that map is composed. MapScale and the KDK hide wait are Virtual Cockpit only.
+- **Cluster type.** `sysConst(541)` can read 2 early in boot on a MOST car, so it is read again at start, on every state change and every 250 ms while connected. A change hands terminal 1 back to stock and re-issues its last request.
+- **Safe frame.** For the 800×298 window the installer writes `CLUSTER_SAFE=150,0,500,278`, the part between the dials, unless a value is already set. The numbers are an estimate until seen on the car.
+
+What to look for in `/tmp/carplay_java.log`: `cluster type:`, `MOST: CarPlay map composed`, `MOST: stock cluster context 72 -> 81`, `stock view mode`. Tests: `tests/MostClusterMapTest.java` (shipping worker and display manager against a recorded display service).
+
+Open points for the car: whether stock enters the MAP view while CarPlay is connected without a stock route, and whether the cluster's own scale bar stays over CarPlay's map.
 
 ## 🔍 How mib-cluster-map does it (Harman MHI2, not MHI2Q)
 
@@ -49,9 +75,11 @@ The pipeline is the same up to the encoder: our hook receives stream 111, `altsc
 
 Already fine: `altscreen_render` takes its size from `ALTSCREEN_W/H` (`altscreen_render/sink_omx_qnx.c:1506-1517`); `ClusterLayerController.reapply()` is a no-op without a stock FPK layout.
 
-## 🛠️ Plan
+## 🛠️ Original plan (takeover design, branch `most-takeover`)
 
-1. **Java contexts.** In `DisplayManagerMIB2High.defineContexts`, on non-G24 with `sysConst(541) != 2`: `dc[80] = dc[81] = {99}`, `dc[82] = {33}`. In `AltScreenModule` (key on the existing `useMostEncoderRate`): nav active maps to 81 (no 80), "Maps on Cluster off" never uses 82.
+Steps 1–3 and 8 describe the takeover and are superseded by the section above. Steps 4–7 are still in use.
+
+1. **Java contexts.** In `DisplayManagerMIB2High.defineContexts`, on non-G24 with `sysConst(541) != 2`: `dc[80] = dc[81] = {99}`, `dc[82] = {33}`. In `AltScreenModule` (key on the cluster type): nav active maps to 81 (no 80), "Maps on Cluster off" never uses 82.
 2. **Stock context and rate on release.** `DisplayManagerMIB2High.switchContext` reports every terminal-1 request from a non-writer thread (`AltScreenModule.noteStockClusterContext`). Override `setUpdateRate(int, int)`: while CarPlay owns terminal 1 on MOST, drop stock writes and remember the last value. Release on MOST: `setUpdateRate(1, 0)` → `switchContext(last stock ctx, fallback 72 = {33})` → `setUpdateRate(1, last stock rate, default 10)`. FPK behaviour stays exactly as it is.
 3. **Rate.** MOST takeover uses 10 fps (stock full rate) for the first car test; raise only after watching the encoder's CPU time and the cluster. For car trials, `/mnt/persist/carplay/cluster_fps` holds one integer 1–30 (`echo 20 > /mnt/persist/carplay/cluster_fps`); it is read at every takeover, so it applies from the next CarPlay connection without a reboot, and logged at WARN in `/tmp/carplay_java.log` (`MOST cluster rate 20 fps from …`). Delete the file to return to 10; anything else in it is ignored with a WARN. Try 15, 20, 30 and compare `series/*_ves_times.txt`, `sloginfo` (videoCore/MOST errors) and the picture.
 4. **Geometry from the environment (done).** `common/cluster_geometry.h`, header-only and shared by the hook (`build_cluster_dict`) and `altscreen_render` (`av_sink_open`), so both always agree: `ALTSCREEN_W/H` (even, 160–1920 × 96–1080), optional `ALTSCREEN_PHYS_W/H` (mm, 20–600; default derived from the VC pitch 292/1440 and 110/542 mm per px, so 800×298 gives 162×60 mm) and `ALTSCREEN_SAFE=x,y,w,h` (default the whole frame). Unset, malformed, odd or 1440×542 keeps the VC constants byte for byte; a custom window gives three identical view areas. The outcome is logged at WARN (`cluster geometry: …`). `carplay.env` maps `CLUSTER_KIND=most`, `CLUSTER_MAP_SIZE=WxH`, `CLUSTER_SAFE`, `CLUSTER_PHYS=WxH` onto those keys and exports nothing for `vc`. Tests: `tests/altscreen_cluster_geometry_test.c` (parser) and `tests/altscreen_command_night_test.c` (the /info dictionary), both in `scripts/altscreen_validation.py` (`geometry`, `command_night`).
