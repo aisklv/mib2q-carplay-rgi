@@ -182,7 +182,6 @@ public class BAPBridge {
      * clears, whatever this says. */
     private volatile boolean infoOnly = false;
     private boolean clusterRouteInfoForced = false;
-    private boolean gfxAvailableForced = false;
     private boolean nativeStopAttempted = false;
     /* Our rgActive forge is an overlay on shared HMI state, not our own flag: the whole
      * navigation app reads DSIResponseContainer.isRgActive() (StartRouteGuidanceSequences,
@@ -2675,43 +2674,21 @@ public class BAPBridge {
     }
 
     /**
-     * Supply graphics-sink notifications only for MOST cluster maps.
-     * MU1316 stores dataRate on ClusterViewMode, not KOMOService. The stock
-     * updateDataRate callback updates both that cache and the output rate; it
-     * must precede updateGfxState, which replays the cached rate when enabled.
+     * KOMO graphics state stays with stock on every platform; this only logs once.
+     *
+     * KOMOService.updateDataRate/updateGfxState are the cluster's own reports. A MOST cluster
+     * repeats them only on a real change, so a forged "false" at route end would stick until
+     * reboot: ClusterViewMode.isMapReady() fails, MAP falls back to COMPASS and the encoder rate
+     * drops to 0, for the stock map as well as CarPlay's. On an FPK cluster the same calls only
+     * parked the stock map in its hidden context.
      */
     private void forceGfxAvailable(boolean available) {
-        if (!available && !gfxAvailableForced) return;
-        /* KOMO gfxAvailable/dataRate gate the stock view modes only on a MOST cluster map
-         * (Util.isClusterMapMOST).  On this FPK cluster (sysConst 541 == 2) the whole chain is a
-         * no-op EXCEPT one side effect: ClusterViewMode.setDataRate -> refreshMapVisibility ->
-         * showKombiMap(viewMode == 3), and viewMode is pinned at COMPASS on FPK, so every rate
-         * change parked the stock kombi map in its hidden context (frozen ~10 fps, roller zoom
-         * swallowed) until the VC re-sent MapViewAndOrientation on a tab switch - visible right
-         * after a disconnect that followed a route (seen 2026-09-21).  Stock itself never calls
-         * refreshMapVisibility on FPK (refreshViewMode returns early). */
-        IFrameworkAccess fw = CarPlayApp.framework();
-        if (fw == null || !de.audi.tghu.navi.app.util.Util.isClusterMapMOST(fw)) return;
-        int desiredRate = available ? 2 : 0;
-        try {
-            if (komoService != null) {
-                komoService.updateDataRate(desiredRate, 1);
-                komoService.updateGfxState(available ? 1 : 0, 1);
-            } else if (csRef != null) {
-                // Preserve recovery when the service reference was not acquired.
-                ClusterViewMode viewMode = csRef.getClusterViewMode();
-                viewMode.setDataRate(desiredRate);
-                viewMode.setGFXAvailable(available);
-                csRef.setKOMODataRate(desiredRate);
-            } else {
-                return;
-            }
-            gfxAvailableForced = available;
-            Log.i(TAG, "KOMO: gfxAvailable=" + available + " dataRate=" + desiredRate);
-        } catch (Throwable t) {
-            Log.w(TAG, "KOMO: graphics state update failed: " + t.getMessage());
-        }
+        if (!available || komoLeftToStockLogged) return;
+        komoLeftToStockLogged = true;
+        Log.i(TAG, "KOMO: graphics state left to stock");
     }
+
+    private boolean komoLeftToStockLogged = false;
 
     /* ============================================================
      * Utilities
