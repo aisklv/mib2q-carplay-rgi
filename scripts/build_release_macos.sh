@@ -44,6 +44,7 @@ for tag in 8.5 8.5-rust; do
 done
 
 cd "$ROOT"
+export QNX_TOOLCHAIN_VARIANT=${QNX_TOOLCHAIN_VARIANT:-8.5} QNX_RUST_IMAGE=${QNX_RUST_IMAGE:-qnx65-armv7-toolchain:8.5-rust}
 ./scripts/prepare_install.sh "$@"
 echo
 # Check the newest zip of each kind (by time: install_* also matches old install_wireless_* zips).
