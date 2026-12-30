@@ -133,7 +133,7 @@ Each assert is there because breaking it makes the `.so` crash or fail to load o
 
 ---
 
-Direct hook builds accept the feature and trace flags below. The release packager always enables audio and wireless, uses normal logging and disables both traces, raw packet logging and laboratory modes.
+Direct hook builds accept the feature and trace flags below. The release packager builds one unified hook (`prepare_install.sh --no-audio` ships it with the audio processing off, see [Deploy and Release](DEPLOY_AND_RELEASE.md)), uses normal logging and disables both traces, raw packet logging and laboratory modes.
 
 All of these are validated as `0`/`1` in `build_hook_common.sh:54-66`, except the toolchain variant.
 

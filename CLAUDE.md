@@ -24,7 +24,7 @@ make renderers  # scripts/build_renderers.sh: build/maneuver_render, build/altsc
 ./scripts/build_release_macos.sh   # one-step release on Apple Silicon (checks host tools, builds images, runs prepare_install.sh)
 ```
 
-Dev hook flags (`0`/`1`, validated in `scripts/build_hook_common.sh`): `HOOK_WIRELESS` (`0` gives a wired-only build in `build/unprotected/`), `HOOK_AUDIO`, `AUDIO_STATE_TRACE`, `ALTSCREEN_PACE_TRACE`, `LOG_RGD_PACKET_RAW`. There is one production log level. `LOG=0` is rejected. Verbose logging is a runtime marker file (`/tmp/carplay_verbose`).
+Dev hook flags (`0`/`1`, validated in `scripts/build_hook_common.sh`): `AUDIO_STATE_TRACE`, `ALTSCREEN_PACE_TRACE`, `LOG_RGD_PACKET_RAW`. There is one production log level. `LOG=0` is rejected. Verbose logging is a runtime marker file (`/tmp/carplay_verbose`).
 
 Tests:
 
@@ -55,7 +55,7 @@ Runtime chain: `smartphone_integrator` → `deploy/smartphone_integrator/carplay
 - `altscreen_render` ↔ Java control: 19832
 - `maneuver_render` ↔ Java commands: 19800
 
-**Native hook (`hook/`).** `hook/main.c` registers a module table: `wireless`, `rgd`/routeguidance, `coverart`, `applinks`, `altscreen`, `telephony`, `vehicle`, `media_nav`, cursor, `decoder_optimize`, plus `audio` and `upmix_level` when `HOOK_AUDIO=1`. Each module declares a `hook_module_def_t` (`hook/framework/hook_framework.h`) and subscribes to seams: iAP2 Identify/messages, transport send/recv, AirPlay setup/info/teardown/control, HTTP and file transfer. The framework never names a module. Initialization is lazy, through one `pthread_once` at the first Cinemo boundary. There is no ELF constructor, and the build enforces that. AirPlay entry points that several modules need are interposed once, in `hook/framework/airplay_seams.c`, and fan out by priority. Injected iAP2 frames go through one worker that drops frames whose `(link_session, generation)` became stale.
+**Native hook (`hook/`).** `hook/main.c` registers a module table: `wireless`, `rgd`/routeguidance, `coverart`, `applinks`, `altscreen`, `telephony`, `vehicle`, `media_nav`, cursor, `decoder_optimize`, `audio` and `upmix_level`. Each module declares a `hook_module_def_t` (`hook/framework/hook_framework.h`) and subscribes to seams: iAP2 Identify/messages, transport send/recv, AirPlay setup/info/teardown/control, HTTP and file transfer. The framework never names a module. Initialization is lazy, through one `pthread_once` at the first Cinemo boundary. There is no ELF constructor, and the build enforces that. AirPlay entry points that several modules need are interposed once, in `hook/framework/airplay_seams.c`, and fan out by priority. Injected iAP2 frames go through one worker that drops frames whose `(link_session, generation)` became stale.
 
 **Java (`java_patch/`).** This is the only Java tree. It holds replacement stock classes (`de/audi/...`) and new code (`com/luka/carplay/...`). `CarPlayApp` keeps the bus alive and runs an ordered module chain (`AltScreenModule`, then `RgdModule`) on a lifecycle worker. The CN jar is the same tree with `java_patch_cn/*.patch` applied with `patch -F0`. The MU1177 (P4212) jar also applies `java_patch_mu1177/*.patch` on top. Stock reference jars live in `java_stock/`.
 

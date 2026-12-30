@@ -542,6 +542,13 @@ patch_displaymanager()  { apply_binpatch_opt displaymanager "$DM_LIB" 755 "GLES2
 patch_deva() {
     DEVA_PATCHED=0
     DEVA_CHANNELS=6
+    # Package without audio processing (prepare_install.sh --no-audio): nothing uses the patch.
+    if grep -q '^audio=no' "$RES/build_info.txt" 2>/dev/null; then
+        echo "  Package without audio processing: $DEVA_LIB is not touched"
+        [ ! -f "$DEVA_LIB.carplay-stock" ] ||
+            echo "  WARN it was patched by an earlier install; run the uninstaller to restore it"
+        return 0
+    fi
     [ -n "${AMP:-}" ] || read_amp
     want_512=0
     if [ "${AMP:-}" = external ]; then
