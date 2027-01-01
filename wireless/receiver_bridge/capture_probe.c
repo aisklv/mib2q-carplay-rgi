@@ -2132,7 +2132,7 @@ MHI2Q_BRIDGE_EXPORT void *_ZnwjRKSt9nothrow_t(unsigned int size, const void *not
     syms = dio_symbols();
     if (!syms)
         return result;
-    if ((size != 0x2f0u || caller != (uintptr_t)syms->manager_new_return) &&
+    if ((size != syms->manager_size || caller != (uintptr_t)syms->manager_new_return) &&
         (size != 0x70u || caller != (uintptr_t)syms->next_new_return))
         return result;
 

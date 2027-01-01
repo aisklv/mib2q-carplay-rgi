@@ -166,6 +166,37 @@ int main(int argc, char **argv)
             assert(s.np_resolve_listener == 0x12a254u);
         }
 
+        if (eq && strncmp(label, "ER_P4212", (size_t)(eq - label)) == 0) {
+            /* Read from the car's own dio_manager (MU1177, 2026-12-29 dump). */
+            assert(s.manager_size == 0x2d8u);
+            assert(s.dio_manager_vptr == 0x1a38e8u);
+            assert(s.dio_manager_dtor == 0x15ae88u);
+            assert(s.init_fn == 0x1717bcu);
+            assert(s.manager_new_return == 0x1717f4u);
+            assert(s.next_new_return == 0x171818u);
+            assert(s.start_airplay_fn == 0x157eb0u);
+            assert(s.stop_airplay_fn == 0x15554cu);
+            assert(s.display_dims_fn == 0x167190u);
+            assert(s.prop_post_wait == 0x15913cu);
+            assert(s.prop_wait_entry == 0x175f60u);
+            assert(s.prop_signal_entry == 0x175e64u);
+            assert(s.prop_dtor_release == 0x15b00cu);
+            assert(s.si_svc_vtable == 0x1a3e70u);
+            assert(s.si_svc_notify_fn == 0x164d20u);
+            assert(s.si_svc_notify_thunk == 0x164d18u);
+            assert(s.si_svc_state_fn == 0x164588u);
+            assert(s.si_loc_primary_slot == 0x1a471cu);
+            assert(s.si_loc_primary_fn == 0x17a7f0u);
+            assert(s.si_loc_secondary_slot == 0x1a4768u);
+            assert(s.si_loc_secondary_fn == 0x17a7e8u);
+            assert(s.np_track == 0x126154u);
+            assert(s.np_playback == 0x126100u);
+            assert(s.np_elapsed == 0x1260d0u);
+            assert(s.np_resolve_listener == 0x127370u);
+        } else {
+            assert(s.manager_size == 0x2f0u);
+        }
+
         /* Negative tests on first image */
         if (idx == 1) {
             struct dio_symbols bad;

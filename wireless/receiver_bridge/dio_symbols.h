@@ -28,6 +28,7 @@ struct dio_symbols {
     uint32_t init_fn;
     uint32_t manager_new_return;
     uint32_t next_new_return;
+    uint32_t manager_size; /* operator new size: 0x2f0, or 0x2d8 on ER_P4212 */
 
     /* Group B: managed mDNS kill guard (capture_probe.c) */
     uint32_t kill_stop_call;
@@ -102,13 +103,18 @@ struct dio_arm_word {
 };
 
 /* Masked ARM32 signatures verified across US_P5087, ER_P5092, JP_P1017,
- * CN_K1004, and CN_P1404 dio_manager binaries. Branch imm24 (0xFF000000) and
+ * CN_K1004, CN_P1404, and ER_P4212 dio_manager binaries. Branch imm24 (0xFF000000) and
  * PC-relative literal loads (0xFFFFF000) are masked; all opcodes, registers,
- * struct offsets, and immediates are exact. */
+ * struct offsets, and immediates are exact.
+ *
+ * ER_P4212 (MU1177) carries an older build whose CDIOManager is 24 bytes
+ * shorter at its tail. Every manager field the bridge touches (up to +0x230)
+ * keeps its offset; three signatures differ and have a _P4212 form, selected by
+ * the allocation size decoded from INIT_FN. */
 static const struct dio_arm_word DIO_SIG_INIT_FN[] = {
     {0xe92d45f0u, 0xffffffffu}, {0xe1a04000u, 0xffffffffu}, {0xe59f5000u, 0xfffff000u}, {0xe24dd01cu, 0xffffffffu},
     {0xe1a06001u, 0xffffffffu}, {0xe1a08002u, 0xffffffffu}, {0xe08f5005u, 0xffffffffu}, {0xeb000000u, 0xff000000u},
-    {0xe5846050u, 0xffffffffu}, {0xe59f3000u, 0xfffff000u}, {0xe3a00e2fu, 0xffffffffu}, {0xe7957003u, 0xffffffffu},
+    {0xe5846050u, 0xffffffffu}, {0xe59f3000u, 0xfffff000u}, {0xe3a00000u, 0xfffff000u}, {0xe7957003u, 0xffffffffu},
     {0xe1a01007u, 0xffffffffu}, {0xeb000000u, 0xff000000u}, {0xe2841040u, 0xffffffffu}, {0xe1a06000u, 0xffffffffu},
     {0xeb000000u, 0xff000000u}, {0xe3560000u, 0xffffffffu}, {0xe5846038u, 0xffffffffu}, {0x0a000000u, 0xff000000u},
     {0xe3a00070u, 0xffffffffu}, {0xe1a01007u, 0xffffffffu}, {0xeb000000u, 0xff000000u}, {0xe1a06000u, 0xffffffffu},
@@ -165,6 +171,10 @@ static const struct dio_arm_word DIO_SIG_PROP_DTOR_REL[] = {
     {0xe59401f0u, 0xffffffffu}, {0xe3500000u, 0xffffffffu}, {0x0a000000u, 0xff000000u}, {0xeb000000u, 0xff000000u},
     {0xe59402e0u, 0xffffffffu}
 };
+static const struct dio_arm_word DIO_SIG_PROP_DTOR_REL_P4212[] = {
+    {0xe59401f0u, 0xffffffffu}, {0xe3500000u, 0xffffffffu}, {0x0a000000u, 0xff000000u}, {0xeb000000u, 0xff000000u},
+    {0xe59402d0u, 0xffffffffu}
+};
 static const struct dio_arm_word DIO_SIG_SI_SVC_STATE[] = {
     {0xe92d40f0u, 0xffffffffu}, {0xe59f4000u, 0xfffff000u}, {0xe59f5000u, 0xfffff000u}, {0xe24dd00cu, 0xffffffffu},
     {0xe08f4004u, 0xffffffffu}, {0xe1a07000u, 0xffffffffu}, {0xe1a06001u, 0xffffffffu}, {0xe7943005u, 0xffffffffu}
@@ -177,6 +187,12 @@ static const struct dio_arm_word DIO_SIG_SI_SVC_SETUP[] = {
 };
 static const struct dio_arm_word DIO_SIG_SI_LOC_FN[] = {
     {0xe5d030c4u, 0xffffffffu}, {0xe92d47f0u, 0xffffffffu}, {0xe3530000u, 0xffffffffu}, {0xe59f4000u, 0xfffff000u}
+};
+static const struct dio_arm_word DIO_SIG_SI_LOC_FN_P4212[] = {
+    {0xe59f2000u, 0xfffff000u}, {0xe59f3000u, 0xfffff000u}, {0xe92d4ff0u, 0xffffffffu}, {0xe08f2002u, 0xffffffffu},
+    {0xe24dd0f4u, 0xffffffffu}, {0xe1a06001u, 0xffffffffu}, {0xe58d3020u, 0xffffffffu}, {0xe7923003u, 0xffffffffu},
+    {0xe58d200cu, 0xffffffffu}, {0xe58d001cu, 0xffffffffu}, {0xe1d333f8u, 0xffffffffu}, {0xe3530002u, 0xffffffffu},
+    {0xda000000u, 0xff000000u}, {0xe59dc01cu, 0xffffffffu}, {0xe5dc30bcu, 0xffffffffu}
 };
 static const struct dio_arm_word DIO_SIG_NP_TRACK[] = {
     {0xe92d4070u, 0xffffffffu}, {0xe1a05001u, 0xffffffffu}, {0xe1a06000u, 0xffffffffu}, {0xeb000000u, 0xff000000u},
@@ -195,6 +211,11 @@ static const struct dio_arm_word DIO_SIG_NP_ELAPSED[] = {
 };
 static const struct dio_arm_word DIO_SIG_NP_REG_CALL[] = {
     {0xe000200au, 0xffffffffu}, {0xe001300bu, 0xffffffffu}, {0xe1a00008u, 0xffffffffu}, {0xe1c42ff8u, 0xffffffffu},
+    {0xeb000000u, 0xff000000u}, {0xe59d0008u, 0xffffffffu}, {0xeb000000u, 0xff000000u}, {0xe1a03001u, 0xffffffffu},
+    {0xe00bb001u, 0xffffffffu}, {0xe59f1000u, 0xfffff000u}, {0xe1a02000u, 0xffffffffu}, {0xe00aa000u, 0xffffffffu}
+};
+static const struct dio_arm_word DIO_SIG_NP_REG_CALL_P4212[] = {
+    {0xe000200au, 0xffffffffu}, {0xe001300bu, 0xffffffffu}, {0xe1a00007u, 0xffffffffu}, {0xe1c42ff8u, 0xffffffffu},
     {0xeb000000u, 0xff000000u}, {0xe59d0008u, 0xffffffffu}, {0xeb000000u, 0xff000000u}, {0xe1a03001u, 0xffffffffu},
     {0xe00bb001u, 0xffffffffu}, {0xe59f1000u, 0xfffff000u}, {0xe1a02000u, 0xffffffffu}, {0xe00aa000u, 0xffffffffu}
 };
@@ -310,6 +331,7 @@ int dio_symbols_resolve_from(const uint8_t *rx_mem, uint32_t rx_va, uint32_t rx_
     size_t i;
     uint32_t reg_call_site, reg_fn;
     unsigned thunk_hits;
+    int p4212;
 
     if (!rx_mem || !rw_mem || !lookup || !out) return 0;
     memset(out, 0, sizeof(*out));
@@ -325,6 +347,14 @@ int dio_symbols_resolve_from(const uint8_t *rx_mem, uint32_t rx_va, uint32_t rx_
     out->fail_stage = 2;
     if (!dio_scan_unique(rx_mem, rx_va, rx_size, DIO_SIG_INIT_FN, DIO_ARRAY_LEN(DIO_SIG_INIT_FN), &out->init_fn))
         return 0;
+    /* mov r0, #imm: an 8-bit value rotated right by twice the 4-bit field. */
+    if (!dio_read_u32(rx_mem, rx_va, rx_size, out->init_fn + 0x28u, &insn)) return 0;
+    {
+        uint32_t rot = ((insn >> 8) & 0xfu) * 2u, imm = insn & 0xffu;
+        out->manager_size = rot ? (imm >> rot) | (imm << (32u - rot)) : imm;
+    }
+    if (out->manager_size != 0x2f0u && out->manager_size != 0x2d8u) return 0;
+    p4212 = out->manager_size == 0x2d8u;
     out->manager_new_return = out->init_fn + 0x38u;
     out->next_new_return = out->init_fn + 0x5cu;
 
@@ -399,7 +429,8 @@ int dio_symbols_resolve_from(const uint8_t *rx_mem, uint32_t rx_va, uint32_t rx_
     if (!dio_match_at(rx_mem, rx_va, rx_size, out->prop_signal_entry, DIO_SIG_PROP_SIGNAL, DIO_ARRAY_LEN(DIO_SIG_PROP_SIGNAL)))
         return 0;
     out->prop_dtor_release = out->dio_manager_dtor + 0x184u;
-    if (!dio_match_at(rx_mem, rx_va, rx_size, out->prop_dtor_release, DIO_SIG_PROP_DTOR_REL, DIO_ARRAY_LEN(DIO_SIG_PROP_DTOR_REL)))
+    if (!dio_match_at(rx_mem, rx_va, rx_size, out->prop_dtor_release,
+                      p4212 ? DIO_SIG_PROP_DTOR_REL_P4212 : DIO_SIG_PROP_DTOR_REL, DIO_ARRAY_LEN(DIO_SIG_PROP_DTOR_REL)))
         return 0;
 
     /* Group F: CSIService vtable, notify thunk (sub r0, r0, #44; b notify), state helper, SharedPtr::operator= */
@@ -439,7 +470,9 @@ int dio_symbols_resolve_from(const uint8_t *rx_mem, uint32_t rx_va, uint32_t rx_
     if (!vtv_iap) return 0;
     out->si_loc_primary_slot = vtv_iap + 0x1cu;
     if (!dio_read_u32(rw_mem, rw_va, rw_size, out->si_loc_primary_slot, &out->si_loc_primary_fn)) return 0;
-    if (!dio_match_at(rx_mem, rx_va, rx_size, out->si_loc_primary_fn, DIO_SIG_SI_LOC_FN, DIO_ARRAY_LEN(DIO_SIG_SI_LOC_FN)))
+    if (!dio_match_at(rx_mem, rx_va, rx_size, out->si_loc_primary_fn,
+                      p4212 ? DIO_SIG_SI_LOC_FN_P4212 : DIO_SIG_SI_LOC_FN,
+                      p4212 ? DIO_ARRAY_LEN(DIO_SIG_SI_LOC_FN_P4212) : DIO_ARRAY_LEN(DIO_SIG_SI_LOC_FN)))
         return 0;
     thunk_hits = 0;
     for (i = 0x20u; i < 0x150u; i += 4u) {
@@ -468,7 +501,8 @@ int dio_symbols_resolve_from(const uint8_t *rx_mem, uint32_t rx_va, uint32_t rx_
         return 0;
 
     out->fail_stage = 12;
-    if (!dio_scan_unique(rx_mem, rx_va, rx_size, DIO_SIG_NP_REG_CALL, DIO_ARRAY_LEN(DIO_SIG_NP_REG_CALL), &reg_call_site))
+    if (!dio_scan_unique(rx_mem, rx_va, rx_size,
+                         p4212 ? DIO_SIG_NP_REG_CALL_P4212 : DIO_SIG_NP_REG_CALL, DIO_ARRAY_LEN(DIO_SIG_NP_REG_CALL), &reg_call_site))
         return 0;
     if (!dio_read_u32(rx_mem, rx_va, rx_size, reg_call_site + 16u, &insn) ||
         !dio_decode_branch(reg_call_site + 16u, insn, &reg_fn))
