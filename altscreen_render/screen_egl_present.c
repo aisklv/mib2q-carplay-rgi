@@ -521,6 +521,20 @@ static int ep_make_loader_textures(screen_egl_present_t *p) {
     return 0;
 }
 
+/* Bytes Screen allocates for a 32m tiled buffer. Both planes are whole 32-row
+ * tile lines, each rounded up to an 8 KiB tile group: screen-c2d refuses a
+ * smaller surface and videoCore sizes the OMX port the same way (plus 48 bytes).
+ * At 1440x542 the rounding adds nothing. At the 800x298 of a MOST cluster it
+ * adds 4096 to chroma: 434176, not 430080, and without it every decoder start
+ * was refused as "source buffer too small". */
+static unsigned int ep_tiled_capacity(unsigned int stride, unsigned int uv_offset,
+                                      unsigned int height) {
+    unsigned int luma = stride * ((height + 31u) & ~31u);
+    unsigned int chroma = stride * ((height / 2u + 31u) & ~31u);
+    if (uv_offset == 0u) uv_offset = (luma + 8191u) & ~8191u;
+    return uv_offset + ((chroma + 8191u) & ~8191u);
+}
+
 static int ep_create_source_buffers(screen_egl_present_t *p) {
     int format = EP_QCOM_TILED_NV12;
     int usage = EP_QCOM_VIDEO_USAGE;
@@ -587,23 +601,14 @@ static int ep_create_source_buffers(screen_egl_present_t *p) {
             stride = 0;
         screen_get_buffer_property_iv(p->source_buffers[i],
                                       SCREEN_PROPERTY_PLANAR_OFFSETS, offsets);
-        /* Qualcomm 32m allocates luma/chroma scanlines in 32-row groups.
-         * Screen exposes no byte-size property on this BSP, but it does expose
-         * the exact stride and UV-plane offset.  Derive a conservative byte
-         * capacity and let the OMX binder reject any allocation smaller than
-         * the component's nBufferSize instead of risking an overrun. */
-        if (stride > 0) {
-            unsigned int chroma_rows = (unsigned int)((p->src_height + 1) / 2);
-            chroma_rows = (chroma_rows + 31u) & ~31u;
-            if (offsets[1] > 0)
-                p->source_capacities[i] = (unsigned int)offsets[1]
-                    + (unsigned int)stride * chroma_rows;
-            else {
-                unsigned int luma_rows = ((unsigned int)p->src_height + 31u) & ~31u;
-                p->source_capacities[i] = (unsigned int)stride
-                    * (luma_rows + chroma_rows);
-            }
-        }
+        /* Screen exposes no byte-size property on this BSP, but it does expose
+         * the exact stride and UV-plane offset. Derive the allocation from them
+         * and let the OMX binder reject one smaller than the component's
+         * nBufferSize instead of risking an overrun. */
+        if (stride > 0)
+            p->source_capacities[i] = ep_tiled_capacity(
+                (unsigned int)stride, offsets[1] > 0 ? (unsigned int)offsets[1] : 0u,
+                (unsigned int)p->src_height);
         if (i == 0) {
             screen_get_buffer_property_iv(p->source_buffers[i],
                                           SCREEN_PROPERTY_FORMAT,

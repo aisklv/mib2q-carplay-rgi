@@ -1057,6 +1057,7 @@ static void test_cluster_dict_custom_window(void)
         d = build_cluster_dict_cfg(0, i, 0, scales[i]);
         assert(d != NULL);
         assert(mock_get_i64(d, "widthPixels") == 800 && mock_get_i64(d, "heightPixels") == 298);
+        assert(mock_get_i64(d, "maxFPS") == 10); /* the MOST encoder's rate */
         assert(mock_get_i64(d, "widthPhysical") == 162 && mock_get_i64(d, "heightPhysical") == 60);
         vas = (const mock_arr_t *)mock_get_child(d, "viewAreas");
         assert(vas && is_mock_arr(vas) && vas->count == 3);
@@ -1073,6 +1074,7 @@ static void test_cluster_dict_custom_window(void)
     d = build_cluster_dict_cfg(0, 0, 0, ALT_SCALE_BALANCED);
     assert(d != NULL);
     assert(mock_get_i64(d, "widthPixels") == 1792 && mock_get_i64(d, "heightPixels") == 672);
+    assert(mock_get_i64(d, "maxFPS") == 30);
     t_rel(d);
     unsetenv("ALTSCREEN_W");
     unsetenv("ALTSCREEN_H");

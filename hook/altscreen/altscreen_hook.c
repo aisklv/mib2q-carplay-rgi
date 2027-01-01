@@ -534,8 +534,28 @@ fail:
 
 #define CLUSTER_DISPLAY_UUID "C1057E12-A0D1-4E20-B0C0-1057E12A0D10"
 
+static const char *alt_geom_getenv(const char *name) { return getenv(name); }
+
+/* A Top-Kombi gets the map through the MOST encoder at stock's 10 fps, so more
+ * frames from the phone are decoded for nothing. The trial file is the one
+ * AltScreenModule reads for the encoder rate; keep path, range and default equal. */
+#define ALT_MOST_FPS_FILE "/mnt/persist/carplay/cluster_fps"
+#define ALT_MOST_FPS      10
+static int alt_most_max_fps(void)
+{
+    FILE *f = fopen(ALT_MOST_FPS_FILE, "r");
+    int n = 0;
+    if (!f) return ALT_MOST_FPS;
+    if (fscanf(f, "%d", &n) != 1 || n < 1 || n > 30) n = ALT_MOST_FPS;
+    fclose(f);
+    return n;
+}
+
 static int alt_cluster_max_fps(void)
 {
+    alt_cluster_geometry_t geom;
+    (void)alt_cluster_geometry_resolve(&geom, alt_geom_getenv);
+    if (geom.custom) return alt_most_max_fps();
     if (cp_dio_owner_is_wireless()) {
         const char *v = getenv("ALTSCREEN_WIRELESS_MAX_FPS");
         if (v && *v) {
@@ -560,8 +580,6 @@ static const alt_cluster_geom_t *alt_geom_for_scale(int s)
         s = ALT_SCALE_STANDARD;
     return &g_alt_geoms[s];
 }
-
-static const char *alt_geom_getenv(const char *name) { return getenv(name); }
 
 /* The geometry for this /info: the Top-Kombi window from the environment, else the VC
  * panel at the Cluster Scale preset.  A custom window ignores the scale: the presets are
@@ -608,7 +626,8 @@ static void *build_cluster_dict_cfg(int night, int zone_mode, int map_view, int 
     if (set_str(d, "name", "Instrument Cluster") != 0 ||
         set_i64(d, "type", 111) != 0 ||
         /* Both wired and wireless default to 30 FPS to match the 30 Hz VC encoder
-         * (wireless remains overridable via ALTSCREEN_WIRELESS_MAX_FPS). */
+         * (wireless remains overridable via ALTSCREEN_WIRELESS_MAX_FPS); a MOST
+         * cluster gets the MOST encoder's rate. */
         set_i64(d, "maxFPS", alt_cluster_max_fps()) != 0 ||
         set_i64(d, "widthPixels", geom.width) != 0 ||
         set_i64(d, "heightPixels", geom.height) != 0 ||
