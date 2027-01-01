@@ -35,7 +35,6 @@ public final class AltScreenStartupTest {
         final CountDownLatch release = new CountDownLatch(1);
         volatile boolean holdBounce;
         volatile int current = 74;
-        volatile int rate = 30;
         volatile int rateCalls = 0;
 
         public Object invoke(Object proxy, Method method, Object[] args) throws Exception {
@@ -48,7 +47,6 @@ public final class AltScreenStartupTest {
                     check(release.await(3, TimeUnit.SECONDS), "bounce release timeout");
                 }
             } else if ("setUpdateRate".equals(name)) {
-                rate = ((Integer)args[1]).intValue();
                 rateCalls++;
             } else if ("getCurrentContextID".equals(name)) {
                 return Integer.valueOf(current);
@@ -79,13 +77,11 @@ public final class AltScreenStartupTest {
         final AltScreenModule module = new AltScreenModule();
         Display display = new Display();
         String scenario = args[0];
-        boolean fpkNoRate = "fpk-no-rate".equals(scenario);
-        field("useMostEncoderRate").setBoolean(null, !fpkNoRate);
         display.holdBounce = "bounce-loss".equals(scenario);
         field("dm").set(module, display.manager());
         field("connected").setBoolean(null, true);
         field("desiredCtx").setInt(null, 81);
-        if ("warm".equals(scenario) || fpkNoRate || display.holdBounce)
+        if ("warm".equals(scenario) || display.holdBounce)
             setRendererReady(true);
         final CountDownLatch started = new CountDownLatch(1);
         Thread worker = new Thread(new Runnable() {
@@ -109,7 +105,6 @@ public final class AltScreenStartupTest {
             publishStop(module);
             display.expect(74);
             display.expectQuiet();
-            check(display.rate == 30, "stock frame rate was not restored");
         } else {
             if ("cold".equals(scenario)) {
                 display.expectQuiet();
@@ -131,14 +126,9 @@ public final class AltScreenStartupTest {
             publishStop(module);
             display.expect(74);
             display.expectQuiet();
-            if (fpkNoRate) {
-                check(!AltScreenModule.isConnected() && display.rateCalls == 0,
-                    "FPK direct-LVDS must never call setUpdateRate, got " + display.rateCalls);
-            } else {
-                check(!AltScreenModule.isConnected() && display.rate == 30 && display.rateCalls > 0,
-                    "release failed");
-            }
+            check(!AltScreenModule.isConnected(), "release failed");
         }
+        check(display.rateCalls == 0, "a Virtual Cockpit must never get setUpdateRate");
         System.out.println("AltScreenStartupTest: " + scenario + " PASS");
     }
 }

@@ -98,6 +98,12 @@ static void wait_for_loader(unsigned count) {
     assert(loader_posts >= count);
 }
 int main(void) {
+    /* videoCore's nBufferSize less its 48 bytes: 1278000 on the VC, 434224 on a
+     * MOST cluster (measured on cars) */
+    assert(ep_tiled_capacity(1536, 835584, 542) == 1277952);
+    assert(ep_tiled_capacity(896, 286720, 298) == 434176);
+    assert(ep_tiled_capacity(896, 0, 298) == 434176);
+    assert(ep_tiled_capacity(896, 0, 288) == 409600);
     GLuint texture = 77;
     EGLImageKHR image = (void *)3;
     unsigned stopped_posts, first_draws;

@@ -37,7 +37,7 @@ SI_S2_OUT="$PROJECT_DIR/build/si-wireless-stage2"
 mkdir -p "$SI_S2_OUT"
 rm -f "$SI_S2_OUT/si_startup"
 docker run --rm --platform=linux/amd64 \
-    "${DOCKER_USER_ARGS[@]}" \
+    ${DOCKER_USER_ARGS[@]+"${DOCKER_USER_ARGS[@]}"} \
     -v "$PROJECT_DIR":/src -w /src "$IMG" \
     arm-unknown-nto-qnx6.5.0eabi-gcc -std=c99 -Os -Wall -Wextra -Werror \
     -DSI_STARTUP_DIR='"/mnt/app/root/si-wireless"' \
@@ -59,6 +59,7 @@ echo "--- 6/7 Rust wireless-daemon (QNX ARMv7) ---"
 # Keep container ownership compatible with any pre-existing target/release dir,
 # run --frozen (offline + locked via the image's pre-warmed /opt/cargo cache),
 # and restore host ownership on cross-target outputs afterwards on Linux.
+# An image without that cache (8.5-rust) fetches the locked std crates from crates.io.
 mkdir -p "$PROJECT_DIR/wireless/daemon/target"
 RUST_CHOWN=""
 if [ -n "$DOCKER_UID" ]; then
@@ -66,7 +67,8 @@ if [ -n "$DOCKER_UID" ]; then
 fi
 docker run --rm --platform=linux/amd64 \
     -v "$PROJECT_DIR":/src -w /src "$QNX_RUST_IMAGE" \
-    bash -c "/opt/rust/qnx-cargo build --frozen --manifest-path /src/wireless/daemon/Cargo.toml --bin wireless-daemon$RUST_CHOWN"
+    bash -c "NET=--frozen; ls /opt/cargo/registry/cache/*/cfg-if-*.crate >/dev/null 2>&1 || NET=--locked
+        /opt/rust/qnx-cargo build \$NET --manifest-path /src/wireless/daemon/Cargo.toml --bin wireless-daemon$RUST_CHOWN"
 DAEMON_BIN="$PROJECT_DIR/wireless/daemon/target/armv7-unknown-nto-qnx650/release/wireless-daemon"
 [ -f "$DAEMON_BIN" ] || { echo "error: wireless-daemon build output missing: $DAEMON_BIN" >&2; exit 1; }
 sha256sum "$DAEMON_BIN"

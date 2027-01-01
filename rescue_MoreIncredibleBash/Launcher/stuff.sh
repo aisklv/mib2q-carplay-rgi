@@ -17,7 +17,7 @@ export SWDLAUTORUN=1 # allows Swdlautorun.txt in root of SD during SWDL process
 # First thing (MMX keeps rebooting), no checks, errors ignored; direct, then on MMX itself.
 echo -ne "\n--- CarPlay rescue: removing carplay_hook jars --\n" | $TEE -i -a $LOG
 CPJ=/mnt/app/eso/hmi/lsd/jars
-CPF="carplay_hook.jar carplay_hook_cn.jar ._carplay_hook.jar ._carplay_hook_cn.jar"
+CPF="carplay_hook.jar carplay_hook_cn.jar carplay_hook_mu1177.jar ._carplay_hook.jar ._carplay_hook_cn.jar ._carplay_hook_mu1177.jar"
 mount -uw /net/mmx/mnt/app 2>/dev/null
 for f in $CPF; do rm -rf /net/mmx$CPJ/$f 2>/dev/null; done
 mount -uw /mnt/app 2>/dev/null

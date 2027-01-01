@@ -14,7 +14,9 @@ fi
 export IPL_CONFIG_DIR="${IPL_CONFIG_DIR:-/etc/eso/production}"
 export IPL_CONFIG_DIR_DIO_MANAGER="${IPL_CONFIG_DIR_DIO_MANAGER:-$IPL_CONFIG_DIR}"
 export CP_SI_CONTROL="${CP_SI_CONTROL:-/tmp/carplay_si_control.sock}"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-${CP_WIRELESS_LIB_PATH:-/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib}}"
+# Append to an inherited path too: boot's own list lacks /mnt/app/armle/usr/lib,
+# where wireless_autoconf finds libsqlite3.so.1.
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${CP_WIRELESS_LIB_PATH:-/mnt/app/root/lib-target:/eso/lib:/mnt/app/usr/lib:/mnt/app/armle/lib:/mnt/app/armle/lib/dll:/mnt/app/armle/usr/lib}"
 
 WLOG=${CP_WIRELESS_LOG:-/tmp/carplay_wireless.log}
 _WTMP=${TMPDIR:-/tmp}

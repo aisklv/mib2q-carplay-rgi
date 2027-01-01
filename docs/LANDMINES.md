@@ -112,8 +112,10 @@ Implementation rules to preserve when changing MHI2Q CarPlay. Detailed derivatio
 
 - DisplayManager id 103 is NOT creatable — reuse stock backings 101/102.
 - Don't switch the altScreen advert off to fix a cluster flap — production ships it ON.
-- `AltScreenModule` is the single cluster-context writer; the stock view-mode chain is dead on FPK.
+- On FPK `AltScreenModule` is the single cluster-context writer; the stock view-mode chain is dead there.
+- On a MOST cluster stock is the writer: replace 72/76 with 81, never block or issue its switches. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - `setActiveDisplayable` / encoder re-point fires only on a context CHANGE.
+- On a MOST cluster the encoder shows only a context's FIRST displayable — keep 99 first, never 98/101/102. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - KSS rejects MOST InfoStates=6 — patch KSSApplication @0x108F42C, or use the LVDS-map path.
 - Don't try to block the VC side drawers from the HU. [Reference](cluster-and-rgi/VC_FPK_STATE_MACHINE.md).
 - Don't force KDK opacity from the phone's target View or a timer. [Reference](cluster-and-rgi/KDK_GEOMETRY_AND_ANIMATION.md).
@@ -151,6 +153,7 @@ Implementation rules to preserve when changing MHI2Q CarPlay. Detailed derivatio
 - Do not upgrade capabilities from late HELLO or trust unnegotiated STATUS. [Reference](altscreen-and-video/ALTSCREEN_PACING_VALIDATION.md#-hello-and-status-boundaries).
 - The altScreen gate is the control-SETUP *response* `enabledFeatures` containing `"altScreen"` (+ `"viewAreas"`) — not `/info` `extendedFeatures`. [Reference](altscreen-and-video/ALTSCREEN_CLUSTER_VIDEO.md).
 - Cluster panel is 1440×542, NOT 1920×720
+- Never run `dmdt ts` (screenshot) on a Top-Kombi (MOST) unit: the DisplayManager crashes and the unit reboots. [Reference](cluster-and-rgi/TOP_KOMBI_MOST.md).
 - `main_disp_modernize` must use the REAL ScreenCopyMain uuid — never fabricate.
 - Don't remove `glFinish` / per-frame external-image rebind in altscreen_render "to look faster"
 - Decode AirPlay failures using the [status-code reference](reference/CARPLAY_STATUS_CODES.md); retain the operation and session context with the numeric code.

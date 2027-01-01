@@ -4,12 +4,16 @@
 #   ./scripts/prepare_install.sh                    # full rebuild + package
 #   ./scripts/prepare_install.sh --no-build         # re-verify & repack existing build outputs
 #   ./scripts/prepare_install.sh [hook_dir]         # optional custom hook dir (default: build/wireless)
+#   ./scripts/prepare_install.sh --no-audio         # stock CarPlay sound: the same hook with
+#                                                   # AUDIO_AMP_MODE=stock, no APAC codec or UpMix model,
+#                                                   # deva-ctrl-qc.so untouched; install_noaudio_<stamp>.zip
 #
-# Stages build/release/{install,uninstall,logging}/mod/ and writes three flat
+# Stages build/release/{install,uninstall,logging,clusterdump}/mod/ and writes four flat
 # M.I.B. release archives (each containing mod/ directly at the ZIP root):
 #   build/install_<stamp>.zip
 #   build/uninstall_<stamp>.zip
 #   build/logging_<stamp>.zip
+#   build/clusterdump_<stamp>.zip   read-only cluster dump (Top-Kombi work) + dmdt flush shim
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -20,20 +24,22 @@ export AUDIO_STATE_TRACE=0 ALTSCREEN_PACE_TRACE=0 LOG_RGD_PACKET_RAW=0
 export WIRELESS_ALT_QEMU=0 HTTP210_LAB=0
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
+AUDIO=yes; AUDIO_TAG=
 IN_ARG=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-build) SKIP_BUILD=1 ;;
+    --no-audio) AUDIO=no; AUDIO_TAG=noaudio_ ;;
     -h|--help)
-      echo "usage: $0 [--no-build] [hook build dir (default: build/wireless)]" >&2
+      echo "usage: $0 [--no-build] [--no-audio] [hook build dir (default: build/wireless)]" >&2
       exit 0
       ;;
     -*)
-      echo "usage: $0 [--no-build] [hook build dir (default: build/wireless)]" >&2
+      echo "usage: $0 [--no-build] [--no-audio] [hook build dir (default: build/wireless)]" >&2
       exit 2
       ;;
     *)
-      [ -z "$IN_ARG" ] || { echo "usage: $0 [--no-build] [hook build dir (default: build/wireless)]" >&2; exit 2; }
+      [ -z "$IN_ARG" ] || { echo "usage: $0 [--no-build] [--no-audio] [hook build dir (default: build/wireless)]" >&2; exit 2; }
       IN_ARG="$1"
       ;;
   esac
@@ -89,22 +95,25 @@ if [ -f "$PROJECT_DIR/build/maneuver_render" ]; then
 fi
 
 OUT="$PROJECT_DIR/build/release"
-ZIP_OUT="$PROJECT_DIR/build/install_${CARPLAY_BUILD_STAMP}.zip"
+ZIP_OUT="$PROJECT_DIR/build/install_${AUDIO_TAG}${CARPLAY_BUILD_STAMP}.zip"
 UNINSTALL_ZIP_OUT="$PROJECT_DIR/build/uninstall_${CARPLAY_BUILD_STAMP}.zip"
 LOGGING_ZIP_OUT="$PROJECT_DIR/build/logging_${CARPLAY_BUILD_STAMP}.zip"
+CLUSTERDUMP_ZIP_OUT="$PROJECT_DIR/build/clusterdump_${CARPLAY_BUILD_STAMP}.zip"
 PKG="$OUT/install"
 MOD="$PKG/mod"
 UPKG="$OUT/uninstall"
 UMOD="$UPKG/mod"
 LPKG="$OUT/logging"
 LMOD="$LPKG/mod"
+CPKG="$OUT/clusterdump"
+CMOD="$CPKG/mod"
 ROOT="$MOD/carplay/root"
 HOOKS="$ROOT/mnt/app/root/hooks"
 SI="$PROJECT_DIR/deploy/smartphone_integrator"
 
 # Fail before replacing an existing output if any reviewed network resource changed.
 python3 "$PROJECT_DIR/scripts/network_patcher.py" status > /dev/null
-rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
+rm -rf "$OUT" "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT" "$CLUSTERDUMP_ZIP_OUT"
 mkdir -p "$HOOKS" "$ROOT/mnt/app/eso/hmi/lsd/jars" "$ROOT/mnt/app/eso/hmi/lsd/images/HMIEarlyAppsEvoHigh"
 
 cp "$PROJECT_DIR/install_MoreIncredibleBash/mod/custom.sh" "$PROJECT_DIR/install_MoreIncredibleBash/mod/command.sh" "$MOD/"
@@ -136,6 +145,16 @@ cp "$PROJECT_DIR/wireless/integration/rc_local_manage.sh" "$UMOD/carplay/"
 chmod 755 "$UMOD/custom.sh" "$UMOD/command.sh" "$UMOD/carplay/rc_local_manage.sh"
 cp "$PROJECT_DIR/logging_MoreIncredibleBash/mod/"{command,custom}.sh "$LMOD/"
 chmod 755 "$LMOD/custom.sh" "$LMOD/command.sh"
+# dmdt flush shim: the installer's cluster gate reads window 33 through it (dmdt _exit()s
+# without flushing redirected output), and the cluster dump preloads it for every dmdt query.
+DMDT_SHIM="$PROJECT_DIR/build/libdmdt_flush.so"
+[ -f "$DMDT_SHIM" ] || { echo "error: missing $DMDT_SHIM (scripts/build_renderers.sh)" >&2; exit 1; }
+cp "$DMDT_SHIM" "$MOD/carplay/libdmdt_flush.so"
+mkdir -p "$CMOD"
+cp "$PROJECT_DIR/clusterdump_MoreIncredibleBash/mod/"{command,custom}.sh "$CMOD/"
+cp "$DMDT_SHIM" "$CMOD/libdmdt_flush.so"
+chmod 755 "$CMOD/custom.sh" "$CMOD/command.sh"
+chmod 644 "$MOD/carplay/libdmdt_flush.so" "$CMOD/libdmdt_flush.so"
 
 # Wireless CarPlay stack stays OUTSIDE root/manifest and patches THIS unit's own btstack + SI
 # dynamically on-device (firmware-agnostic across US/ER/JP/etc.; unsupported trains stay wired).
@@ -205,8 +224,10 @@ PYWMAN
 python3 "$PROJECT_DIR/scripts/check_model_settings.py" "$SI/carplay.env" "$PROJECT_DIR"/models/*/settings.json
 
 cp "$IN/libcarplay_hook.so" "$HOOKS/"
-cp "$IN/libcarplay_apac.so" "$HOOKS/"
-cp "$PROJECT_DIR/models/scene-masknet-v2/scene_masknet_v2.bin" "$HOOKS/"
+if [ "$AUDIO" = yes ]; then
+  cp "$IN/libcarplay_apac.so" "$HOOKS/"
+  cp "$PROJECT_DIR/models/scene-masknet-v2/scene_masknet_v2.bin" "$HOOKS/"
+fi
 cp "$PROJECT_DIR/build/maneuver_render" "$PROJECT_DIR/build/altscreen_render" "$HOOKS/"
 cp "$PROJECT_DIR/maneuver_render/resources/flag_atlas.rgba" "$HOOKS/"
 cp "$SI/carplay.env" "$SI"/carplay_{startup,monitor,processes,cleanup,ncm_cleanup}.sh "$HOOKS/"
@@ -218,9 +239,9 @@ for f in startncm.sh stopncm.sh usblauncher_otg.lua; do
   cp "$NCM/stock/$f" "$MOD/carplay/ncm/stock/"
   cp "$NCM/payload/$f" "$MOD/carplay/ncm/payload/"
 done
-# Both Java variants ship; custom.sh keeps the one for the E2P region and removes the other.
+# All Java variants ship; custom.sh keeps the one for the E2P train/region and removes the others.
 cp "$PROJECT_DIR/build/carplay_hook.jar" "$ROOT/mnt/app/eso/hmi/lsd/jars/carplay_hook.jar"
-cp "$PROJECT_DIR/build/carplay_hook_cn.jar" "$ROOT/mnt/app/eso/hmi/lsd/jars/"
+cp "$PROJECT_DIR/build/carplay_hook_cn.jar" "$PROJECT_DIR/build/carplay_hook_mu1177.jar" "$ROOT/mnt/app/eso/hmi/lsd/jars/"
 cp "$PROJECT_DIR/deploy/hmi/HMIEarlyAppsEvoHigh/2199999.png" "$ROOT/mnt/app/eso/hmi/lsd/images/HMIEarlyAppsEvoHigh/"
 cp "$PROJECT_DIR/deploy/hmi/carplay_dolby_atmos.png" \
    "$PROJECT_DIR/deploy/hmi/carplay_badge_20.png" \
@@ -242,20 +263,22 @@ cat > "$MOD/carplay/build_info.txt" <<EOF
 built_at=$BUILD_HUMAN ($CARPLAY_BUILD_ISO)
 stamp=$CARPLAY_BUILD_STAMP
 commit=$GIT_REV$GIT_DIRTY
-audio=yes
+audio=$AUDIO
 wireless=yes
 EOF
 
 # Flat M.I.B. archives: mod/ sits directly at each ZIP root so extracting onto
 # the SD card root works without stripping an extra wrapper folder.
-rm -f "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT"
+rm -f "$ZIP_OUT" "$UNINSTALL_ZIP_OUT" "$LOGGING_ZIP_OUT" "$CLUSTERDUMP_ZIP_OUT"
 ( cd "$PKG"  && COPYFILE_DISABLE=1 zip -qrX "$ZIP_OUT" mod )
 ( cd "$UPKG" && COPYFILE_DISABLE=1 zip -qrX "$UNINSTALL_ZIP_OUT" mod )
 ( cd "$LPKG" && COPYFILE_DISABLE=1 zip -qrX "$LOGGING_ZIP_OUT" mod )
+( cd "$CPKG" && COPYFILE_DISABLE=1 zip -qrX "$CLUSTERDUMP_ZIP_OUT" mod )
 
-echo "Built $BUILD_HUMAN from $GIT_REV$GIT_DIRTY, audio: yes, wireless: yes"
+echo "Built $BUILD_HUMAN from $GIT_REV$GIT_DIRTY, audio: $AUDIO, wireless: yes"
 ( cd "$PKG" && find . -type f | sort )
-echo "Staged:        build/release/{install,uninstall,logging}/mod"
+echo "Staged:        build/release/{install,uninstall,logging,clusterdump}/mod"
 echo "Install zip:   build/$(basename "$ZIP_OUT")  (extract mod/ onto M.I.B. SD card root)"
 echo "Uninstall zip: build/$(basename "$UNINSTALL_ZIP_OUT")"
 echo "Logging zip:   build/$(basename "$LOGGING_ZIP_OUT")"
+echo "Cluster dump:  build/$(basename "$CLUSTERDUMP_ZIP_OUT")"

@@ -107,7 +107,9 @@ public final class TransportDevicePolicyTest {
             m.setAccessible(true); m.invoke(handler,devices,"test discovery");
         }
         void press(boolean yes) throws Exception {
-            Class c=Class.forName("de.audi.app.terminalmode.hmi.NewDeviceHMIHandler$"+(yes?10:11));
+            // MU1177 has no CarLife "other mode" button ($8 elsewhere): its classes sit one lower, up to $14.
+            int shift=NewDeviceHMIHandler.class.getResource("NewDeviceHMIHandler$15.class")==null?1:0;
+            Class c=Class.forName("de.audi.app.terminalmode.hmi.NewDeviceHMIHandler$"+((yes?10:11)-shift));
             Constructor ctor=c.getDeclaredConstructor(NewDeviceHMIHandler.class); ctor.setAccessible(true);
             Object button=ctor.newInstance(handler);
             Method m=c.getDeclaredMethod("accept",ButtonModelApp.class); m.setAccessible(true);

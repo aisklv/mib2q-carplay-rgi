@@ -1,6 +1,7 @@
 #!/bin/sh
 # Firmware gates of the M.I.B. installer:
 #  - java_jar(): E2P region US/ER/JP -> carplay_hook.jar, CN -> carplay_hook_cn.jar, else none;
+#    train ER P4212 (MU1177) -> carplay_hook_mu1177.jar;
 #  - train_verified(): only the trains this release was verified on;
 #  - read_train()/train_field(): the E2P train (modifyE2P r 3A0 19, bytes spaced or not)
 #    decodes to text and splits into platform/region/brand/version;
@@ -21,13 +22,14 @@ for sh in $shells; do
     # Truncated names and KR strings below are synthetic negative-test inputs,
     # not an inventory of real firmware releases.
     for case in MHI2Q_US_AUG22_P508:carplay_hook.jar MHI2Q_ER_AUG22_P509:carplay_hook.jar MHI2Q_JP_AUG22_P101:carplay_hook.jar \
-                MHI2Q_CN_AUG22_K100:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1002:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1301:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1404:carplay_hook_cn.jar MHI2Q_KR_AUG22_P500: :; do
+                MHI2Q_CN_AUG22_K100:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1002:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1301:carplay_hook_cn.jar MHI2Q_CN_AUG22_P1404:carplay_hook_cn.jar MHI2Q_KR_AUG22_P500: \
+                MHI2Q_ER_AUG22_P4212:carplay_hook_mu1177.jar MHI2Q_ER_AUG22_P4170:carplay_hook.jar MHI2Q_US_AUG22_P4212:carplay_hook.jar :; do
         train=${case%%:*}; want=${case#*:}
         got=$("$sh" -c ". $T/f.sh; TRAIN=$train; java_jar")
         [ "$got" = "$want" ] || fail "$sh" "train '$train' -> '$got', want '$want'"
     done
     for case in MHI2Q_US_AUG22_P5087:y MHI2Q_ER_AUG22_P5092:y MHI2Q_ER_AUG22_P5152:y MHI2Q_JP_AUG22_P1017:y MHI2Q_CN_AUG22_K1004:y MHI2Q_CN_AUG22_P1002:y MHI2Q_CN_AUG22_P1301:y MHI2Q_CN_AUG22_P1404:y \
-                MHI2Q_US_AUG22_P4246:n MHI2Q_US_AUG22_P4171:n MHI2Q_ER_AUG22_P4170:n MHI2Q_US_AUG22_P508:n \
+                MHI2Q_US_AUG22_P4246:n MHI2Q_US_AUG22_P4171:n MHI2Q_ER_AUG22_P4170:n MHI2Q_ER_AUG22_P4212:n MHI2Q_US_AUG22_P508:n \
                 MHI2Q_ER_AUG22_P50921:n MHI2Q_CN_AUG22_P100:n MHI2Q_CN_AUG22_P10020:n MHI2Q_CN_AUG22_P130:n MHI2Q_CN_AUG22_P13010:n MHI2Q_CN_AUG22_P140:n MHI2Q_CN_AUG22_P14040:n MHI2Q_KR_AUG22_P5000:n :n; do
         train=${case%:*}; want=${case##*:}
         got=$("$sh" -c ". $T/f.sh; TRAIN=$train; train_verified && echo y || echo n")

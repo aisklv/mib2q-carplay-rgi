@@ -1,0 +1,28 @@
+--- a/de/audi/app/terminalmode/ExternalEventsListener.java
++++ b/de/audi/app/terminalmode/ExternalEventsListener.java
+@@ -16,7 +16,6 @@
+ import de.audi.app.terminalmode.statemachine.Resource;
+ import de.audi.app.terminalmode.statemachine.commands.AbstractCommand;
+ import de.audi.atip.hmi.HMIService;
+-import de.audi.atip.hmi.event.DrawerEvent;
+ import de.audi.atip.interapp.phone.ITelState;
+ import de.audi.atip.interapp.phone.ITelStateListener;
+ import de.audi.atip.log.LogChannel;
+@@ -272,17 +271,10 @@
+             .create()
+             .addSingle(new HMIDeactivated(this.context, this.stateHandler))
+             .execute("ExternalEventsListener.AP_METHOD_HMI_DEACTIVATED");
+-    }
+-
+-    private void closeAllDrawer() {
+-        this.logger.log(10000000, "[%1.hmiActivated] - closeSelectionDrawer()", LOGCLASS);
+-        DrawerEvent drawerEvent = new DrawerEvent(this.hmiService.getRootWindow(0), 7);
+-        this.hmiService.getEventDispatcher().postEvent(drawerEvent);
+     }
+ 
+     private void hmiActivated() {
+         this.context.getKeyEventsHandler().activate();
+-        this.closeAllDrawer();
+         this.activateScreen();
+     }
+ 

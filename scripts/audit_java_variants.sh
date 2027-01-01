@@ -2,9 +2,10 @@
 # Each Java variant must link cleanly against every firmware it is installed on:
 #   build/carplay_hook.jar     vs java_stock/US_MU1316_lsd.jar, EU_MU1329_lsd.jar
 #   build/carplay_hook_cn.jar  vs java_stock/CN_MU1003_lsd.jar, CN_MU1301_lsd.jar, CN_MU1404_lsd.jar
+#   build/carplay_hook_mu1177.jar  vs java_stock/EU_MU1177_lsd.jar
 # (tests/JavaStockLinkageAudit.java: patch->stock and stock->patch member links).
-# Keep this matrix in step with java_jar() in the installer (E2P region US/ER/JP -> US jar,
-# CN -> CN jar).  JP MU1017 has no java_stock jar: its replaced stock classes are
+# Keep this matrix in step with java_jar() in the installer (train P4212 -> MU1177 jar, else
+# E2P region US/ER/JP -> US jar, CN -> CN jar).  JP MU1017 has no java_stock jar: its replaced stock classes are
 # byte-identical to US.
 set -euo pipefail
 PROJECT_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,10 +26,11 @@ audit carplay_hook.jar EU_MU1329_lsd.jar
 audit carplay_hook_cn.jar CN_MU1003_lsd.jar
 audit carplay_hook_cn.jar CN_MU1301_lsd.jar
 audit carplay_hook_cn.jar CN_MU1404_lsd.jar
+audit carplay_hook_mu1177.jar EU_MU1177_lsd.jar
 "$JDK/bin/java" -cp "$T:$ASM" JavaStockCompatibilityAudit \
     "$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" "$PROJECT_DIR/java_stock/CN_MU1301_lsd.jar" \
     "$PROJECT_DIR/build/carplay_hook_cn.jar"
 "$JDK/bin/java" -cp "$T:$ASM" JavaStockCompatibilityAudit \
     "$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" "$PROJECT_DIR/java_stock/CN_MU1404_lsd.jar" \
     "$PROJECT_DIR/build/carplay_hook_cn.jar"
-echo "Java variants link cleanly: US+EU jar vs MU1316/MU1329, CN jar vs MU1003/MU1301/MU1404 PASS"
+echo "Java variants link cleanly: US+EU jar vs MU1316/MU1329, CN jar vs MU1003/MU1301/MU1404, MU1177 jar vs MU1177 PASS"

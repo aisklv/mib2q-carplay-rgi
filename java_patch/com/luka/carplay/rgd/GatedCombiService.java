@@ -41,6 +41,8 @@ public class GatedCombiService implements CombiBAPServiceNavi {
     private static long bit(int id) { return 1L << id; }
     private long allowed() {
         return (blockRouteGuidance ? 0L : ROUTE)
+            /* MOST: ActiveRGType answers the driver's view choice; without it MAP is never left or entered. */
+            | (com.luka.carplay.core.AltScreenModule.isMostCluster() ? bit(39) : 0L)
             | (blockCurrentPositionInfo ? 0L : POSITION)
             | (blockMapOverlay ? 0L : MAP_OVERLAY);
     }
@@ -106,7 +108,7 @@ public class GatedCombiService implements CombiBAPServiceNavi {
             catch (Throwable t) { replayFailure(45, t); }
         }
         long work = pending & allowed();
-        long syncWork = (work & SYNC) == 0L ? 0L : known & SYNC;
+        long syncWork = (work & SYNC) == 0L ? 0L : known & SYNC & allowed();
         work |= syncWork;
         boolean syncFailed = false;
         for (int i = 0; i < ORDER.length; i++) {

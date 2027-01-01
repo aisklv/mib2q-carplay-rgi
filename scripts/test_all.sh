@@ -110,6 +110,28 @@ run_graft_dial_retry() {
     "$out_gcc"
 }
 
+# Resolves the receiver bridge's addresses in every unpacked dio_manager.
+run_dio_symbols() {
+    local root="${CARPLAY_UNPACKED_ROOT:-$ROOT/../../Tools/mhi2q-qemu/out/unpacked}" f train
+    local images=()
+    for f in "$root"/*/qnx6/MMX2QC/app/10/default/app/eso/bin/apps/dio_manager; do
+        [ -f "$f" ] || continue
+        train="${f#"$root"/}"; train="${train%%/*}"
+        case "$train" in
+            MHI2Q_US_*P5087*) train=US_P5087 ;;
+            MHI2Q_ER_*P4212*) train=ER_P4212 ;;
+        esac
+        images+=("$train=$f")
+    done
+    if [ "${#images[@]}" -eq 0 ]; then
+        echo "SKIP: no unpacked dio_manager under $root"
+        return 0
+    fi
+    cc -std=c11 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Iwireless/receiver_bridge \
+        wireless/receiver_bridge/test_dio_symbols.c -ldl -lpthread -o "$LOG_DIR/dio_symbols" &&
+        "$LOG_DIR/dio_symbols" "${images[@]}"
+}
+
 for group in "${SELECTED_GROUPS[@]}"; do
     echo "=== [$group] ==="
     case "$group" in
@@ -173,6 +195,7 @@ for group in "${SELECTED_GROUPS[@]}"; do
             run_step "test_wireless_hook_contract" python3 tests/test_wireless_hook_contract.py
             run_step "test_wireless_audio_codec" python3 tests/test_wireless_audio_codec.py
             run_step "wireless test_perf_guard" python3 wireless/test_perf_guard.py
+            run_step "test_dio_symbols" run_dio_symbols
             for t in \
                 wireless/integration/test_bridge_quiesce.py \
                 wireless/integration/test_carplay_install_prep.py \

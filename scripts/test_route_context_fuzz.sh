@@ -19,11 +19,12 @@ CP="$PROJECT_DIR/build/carplay_hook.jar:$PROJECT_DIR/java_stock/US_MU1316_lsd.ja
     "$PROJECT_DIR/tests/AltScreenContextFuzzTest.java" \
     "$PROJECT_DIR/tests/RouteGenerationFuzzTest.java" \
     "$PROJECT_DIR/tests/RouteGuidanceDeltaTest.java"
-for variant in us eu cn; do
+for variant in us eu cn mu1177; do
     case "$variant" in
         us) jar=carplay_hook.jar; stock=US_MU1316_lsd.jar ;;
         eu) jar=carplay_hook.jar; stock=EU_MU1329_lsd.jar ;;
         cn) jar=carplay_hook_cn.jar; stock=CN_MU1003_lsd.jar ;;
+        mu1177) jar=carplay_hook_mu1177.jar; stock=EU_MU1177_lsd.jar ;;
     esac
     CP="$TEST_DIR:$PROJECT_DIR/build/$jar:$PROJECT_DIR/java_stock/$stock"
     for seed in $SEEDS; do

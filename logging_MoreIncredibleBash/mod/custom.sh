@@ -163,6 +163,7 @@ fi
              /mnt/app/root/hooks/altscreen_render \
              /mnt/app/eso/hmi/lsd/jars/carplay_hook.jar \
              /mnt/app/eso/hmi/lsd/jars/carplay_hook_cn.jar \
+             /mnt/app/eso/hmi/lsd/jars/carplay_hook_mu1177.jar \
              /mnt/app/eso/lib/libairplay.so \
              /mnt/app/eso/lib/libairplay.so.carplay-stock \
              /mnt/app/eso/lib/libdm_modMain.so \

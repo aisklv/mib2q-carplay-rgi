@@ -235,6 +235,11 @@ cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
     tests/altscreen_maps_profile_test.c -o "$OUT/alt_maps_profile"
 "$OUT/alt_maps_profile"
 
+printf '%-32s ' altscreen_cluster_geometry_test
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    tests/altscreen_cluster_geometry_test.c -o "$OUT/alt_cluster_geometry"
+"$OUT/alt_cluster_geometry"
+
 printf '%-32s ' altscreen_av_test
 cc -std=gnu99 -O2 -Wall -Wextra -Werror \
     -Wno-unused-variable -Wno-unused-but-set-variable -Ihook \
@@ -546,6 +551,12 @@ sh scripts/test_install_ncm.sh
 printf '%-32s ' install_java_gate_test
 sh scripts/test_install_java_gate.sh
 
+printf '%-32s ' si_wireless_patcher_test
+python3 tests/test_si_wireless_patcher.py
+
+printf '%-32s ' install_cluster_gate_test
+sh scripts/test_install_cluster_gate.sh
+
 printf '%-32s ' java_variants_link_test
 bash scripts/build_java.sh > /dev/null
 bash scripts/audit_java_variants.sh
@@ -565,6 +576,11 @@ bash scripts/test_install_network_policy.sh
 
 printf '%-32s ' logging_mib_test
 sh scripts/test_logging_mib.sh
+sh scripts/test_clusterdump_mib.sh
+sh scripts/test_firmwaredump_mib.sh
+
+printf '%-32s ' dmdt_flush_test
+sh scripts/test_dmdt_flush.sh
 
 printf '%-32s ' supervisor_lifecycle_test
 sh scripts/test_supervisor_lifecycle.sh

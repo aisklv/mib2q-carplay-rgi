@@ -61,7 +61,17 @@ final class RgdModule implements Module {
     }
 
     public void stop() {
-        if (rg != null) { rg.stop(); rg.disengageTakeover(); rg = null; }
-        if (naviHandle != null) { naviHandle.release(); naviHandle = null; }
+        /* The native route-guidance gate must reopen even when the teardown throws. */
+        RouteGuidance r = rg;
+        rg = null;
+        try {
+            if (r != null) {
+                try { r.stop(); }
+                catch (Throwable t) { Log.w(TAG, "route guidance stop failed: " + t); }
+                finally { r.disengageTakeover(); }
+            }
+        } finally {
+            if (naviHandle != null) { naviHandle.release(); naviHandle = null; }
+        }
     }
 }

@@ -221,6 +221,19 @@ public final class AltScreenNavStatusGate {
         scheduleInstallLocked();
     }
 
+    /** MOST: apply or hand back stock's "navigation on the smartphone" state after a CarPlay
+     *  ownership edge.  NavigationJobs reads the live decision, so a late task cannot be stale. */
+    static void refreshSmartphoneNavigation() {
+        try {
+            navigationAccess.execute(new Runnable() {
+                public void run() {
+                    ClusterService cs = navigationAccess.cluster();
+                    if (cs != null) cs.refreshSmartphoneNavigation();
+                }
+            });
+        } catch (Throwable t) { warn(t); }
+    }
+
     public static synchronized void onCombiBAPServiceChanged(ClusterService cs) {
         CombiBAPServiceNavi current = null;
         try { if (cs != null) current = cs.getCombiBAPListenerCombiService(); }

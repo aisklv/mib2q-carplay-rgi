@@ -280,7 +280,7 @@ public final class ClusterLayerController {
     private static void applyNow(IDisplayManagerKombiControl dm, int terminal, Geometry geometry,
                                  boolean stockVisible, int stockOpacity) {
         boolean popup;
-        boolean carplayOwnsCluster = com.luka.carplay.core.AltScreenModule.isConnected();
+        boolean carplayOwnsCluster = com.luka.carplay.core.AltScreenModule.ownsClusterContext();
         int permittedOpacity;
         synchronized (LOCK) {
             popup = carplayOwnsCluster && haveVcStage ? vcPopup : lastStockPopup;

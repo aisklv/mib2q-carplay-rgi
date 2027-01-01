@@ -30,16 +30,38 @@ The hook and renderers honor `QNX_TOOLCHAIN_VARIANT`. When it is unset, both pre
 
 The BSP client libraries (`libscreen`, `libEGL`, `libGLESv2`, `libOmxCore`) export their API **only on the unit**, because the generic SDP does not have them. The renderer build therefore generates **import stubs**: the right symbol names with empty bodies, under the right SONAME, so the link resolves. It also links with `--allow-shlib-undefined`, which leaves each BSP library's own dependencies to be resolved on the unit at runtime.
 
+## 🍎 Building and testing on macOS
+
+`scripts/build_release_macos.sh` is the one-step release build on an Apple Silicon Mac. It checks the host tools and names the missing ones. If an image is absent, it builds `:8.5` and `:8.5-rust` from `../qnx65-armv7-toolchain` (or `QNX_TOOLCHAIN_DIR`) and then runs `scripts/prepare_install.sh`. It then checks that the newest install, uninstall and logging zips open. Under amd64 emulation an image build sometimes drops with `error reading from server: EOF`; the script retries once.
+
+| Host tool | Why | Install |
+|---|---|---|
+| `readelf` | release library checks in `prepare_install.sh` | `brew install binutils` (keg-only, the script adds it to `PATH`) |
+| `ld.lld` | `wireless/graft/build_universal_blob.py` links the btstack graft on the host | `brew install lld` |
+| JDK 8 | the Java patch compiles with `-source/-target 1.4` | `brew install --cask zulu@8`, or `JAVA8_HOME` |
+| Python 3.10+ | `scripts/network_patcher.py` | `brew install python` |
+| `7zz` | unpacking firmware updates | `brew install sevenzip` |
+
+Installer tests run against real firmware. `scripts/unpack_firmware.sh <update.7z|folder> <NAME>` unpacks an update into `$CARPLAY_UNPACKED_ROOT/<NAME>/qnx6/MMX2QC/{app,efs-sys}/10/default/…`. The default root is `../../Tools/mhi2q-qemu/out/unpacked`. The script reads the QNX6 `app.img`/`system.img` with [`tools/qnx6_extract.py`](../../tools/qnx6_extract.py), whose filesystem starts at `0x2000`. Name the folder `<train>_<MU>`, for example `MHI2Q_ER_AUG22_P5092_MU1329`.
+
+`scripts/test_install_eu.sh` builds a fake unit only from the EU `MHI2Q_ER_AUG22_P5092_MU1329` firmware. It then runs the staged installer, a re-run and the standalone uninstaller. It checks the verified-train gate and wired + wireless + Wi-Fi activation, that each stock file keeps a byte-exact `.carplay-stock`, that a re-run leaves the unit unchanged, and that uninstall returns the whole unit to stock byte for byte. The unit ships GNU awk, and `rc_local_manage.sh` passes it multi-line `-v` values. Because the macOS awk rejects these, the installer tests and `scripts/run_tests.sh` run in Debian through `scripts/run_linux_tests.sh`. Its container uses a Korn `/bin/sh` as the unit does. Debian has no JDK 8, so in the container `run_tests.sh` stops at `java_variants_link_test`. The tests from that one on (`build_java.sh` + `audit_java_variants.sh`, `test_binpatch.sh`, `test_airplay_*`, `test_network_patcher.py`, `test_install_e2e.sh`, `test_install_network_policy.sh`, `test_logging_mib.sh`, `test_supervisor_lifecycle.sh`) run natively on macOS with JDK 8.
+
+```bash
+./scripts/build_release_macos.sh
+./scripts/unpack_firmware.sh ~/Firmwares/HU/<update>.7z MHI2Q_ER_AUG22_P5092_MU1329
+./scripts/run_linux_tests.sh
+```
+
 ## ⚙️ What each script builds
 
 | Script | Input | Output | Notes |
 |---|---|---|---|
 | `Makefile` | — | — | Convenience entrypoint (`make build`, `make pack`, `make hook`, `make java`, `make renderers`, `make wireless`, `make test`, `make test-fast`). |
-| `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
+| `scripts/prepare_install.sh [--no-build]` | Java, renderers, wireless stack, audio and installer payloads | `build/install_<stamp>.zip`, `build/uninstall_<stamp>.zip`, `build/logging_<stamp>.zip`, `build/clusterdump_<stamp>.zip` (staged under `build/release/`) | Unified release package (`mod/` directly at each ZIP root). Pass `--no-build` to re-verify and repack existing outputs. |
 | `scripts/build_wireless.sh` | Wireless components and the shared hook | Wireless daemon, SI adapter, launcher, helpers and unified hook under their respective build directories | The unified hook and APAC library are written to `build/wireless/`. |
 | `scripts/build_hook.sh` | `hook/`, `apac_decoder/`, `wireless/receiver_bridge/` | `build/wireless/libcarplay_hook.so` (+ `libcarplay_apac.so`) | Unified wired + wireless + audio + APAC hook build (always compiles the full feature set; wireless paths stay inert unless `CARPLAY_DIO_OWNER_MODE=wireless`). |
 | `scripts/build_hook_common.sh` | — | — | The one shared compile+verify core, `carplay_build_hook()`, sourced by `scripts/build_hook.sh`. |
-| `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
+| `scripts/build_java.sh` | `java_patch/` (+ `java_patch_cn/*.patch`, `java_patch_mu1177/*.patch`) + `java_resources/` | `build/carplay_hook.jar` (US/EU) + `build/carplay_hook_cn.jar` (CN) + `build/carplay_hook_mu1177.jar` (EU P4212), each with a `-build.json` receipt | Targets Foundation 1.1 with `-source 1.4 -target 1.4`. It takes no arguments. |
 | `scripts/build_renderers.sh [grid]` | `maneuver_render/`, `altscreen_render/`, `common/` | `build/maneuver_render`, `build/altscreen_render` (+ `build/libmaneuver_scene.a`) | The `grid` argument adds `-DCR_DEBUG_GRID` to the maneuver build. |
 | `scripts/apac_flags.sh` | — | — | The single source of the APAC compiler flags. The hook core and `apac_decoder/bench/build_qnx_bench.sh` both source it. |
 | `scripts/test_all.sh [--fast] [group ...]` | Entire repository (`checks`, `amp`, `hook`, `renderers`, `java`, `wireless`, `installer`) | — | Single-entry host test runner across C/C++, Rust, Java, Python, amp contract and installer E2E suites. `--fast` skips the long libFuzzer runs. |
@@ -111,7 +133,7 @@ Each assert is there because breaking it makes the `.so` crash or fail to load o
 
 ---
 
-Direct hook builds accept the feature and trace flags below. The release packager always enables audio and wireless, uses normal logging and disables both traces, raw packet logging and laboratory modes.
+Direct hook builds accept the feature and trace flags below. The release packager builds one unified hook (`prepare_install.sh --no-audio` ships it with the audio processing off, see [Deploy and Release](DEPLOY_AND_RELEASE.md)), uses normal logging and disables both traces, raw packet logging and laboratory modes.
 
 All of these are validated as `0`/`1` in `build_hook_common.sh:54-66`, except the toolchain variant.
 
@@ -163,7 +185,7 @@ limits: [Pacing Validation](../altscreen-and-video/ALTSCREEN_PACING_VALIDATION.m
 
 ## 📦 The Java build
 
-`build_java.sh` builds two variants of `java_patch/`, the only Java tree: `carplay_hook.jar` against `java_stock/US_MU1316_lsd.jar` (US MU1316, EU MU1329 and JP MU1017 have byte-identical stock classes for everything we replace) and `carplay_hook_cn.jar`, the same tree with the CN stock delta from `java_patch_cn/` applied strictly (`patch -F0`), against `java_stock/CN_MU1003_lsd.jar`. `scripts/audit_java_variants.sh` (in `run_tests.sh`) requires 0 linkage errors for each jar on its firmwares. Both compile with two OSGi jars, using the bundled Zulu JDK 8 `javac` with `-source 1.4 -target 1.4` (`:17-23`, `:62`). It then copies `java_resources/` into the jar (`:70`). The unit runs IBM J9 **Foundation Profile 1.1** (about J2SE 1.4, `jclfoun11`), so the bytecode is major version 48 and the code cannot use generics, enums, enhanced for-loops or autoboxing. `-target 1.4` matters because it makes `"a"+b` compile to `StringBuffer`; the runtime has no `StringBuilder`.
+`build_java.sh` builds three variants of `java_patch/`, the only Java tree: `carplay_hook.jar` against `java_stock/US_MU1316_lsd.jar` (US MU1316, EU MU1329 and JP MU1017 have byte-identical stock classes for everything we replace) and `carplay_hook_cn.jar`, the same tree with the CN stock delta from `java_patch_cn/` applied strictly (`patch -F0`), against `java_stock/CN_MU1003_lsd.jar`. `carplay_hook_mu1177.jar` applies `java_patch_mu1177/` on top of the CN delta and compiles against `java_stock/EU_MU1177_lsd.jar`, for the older European train MHI2Q_ER_AUG22_P4212 only (checked offline, not on a car). `scripts/audit_java_variants.sh` (in `run_tests.sh`) requires 0 linkage errors for each jar on its firmwares. All compile with two OSGi jars, using the bundled Zulu JDK 8 `javac` with `-source 1.4 -target 1.4` (`:17-23`, `:62`). It then copies `java_resources/` into the jar (`:70`). The unit runs IBM J9 **Foundation Profile 1.1** (about J2SE 1.4, `jclfoun11`), so the bytecode is major version 48 and the code cannot use generics, enums, enhanced for-loops or autoboxing. `-target 1.4` matters because it makes `"a"+b` compile to `StringBuffer`; the runtime has no `StringBuilder`.
 
 Trap: targeting 1.4 against a JDK 8 `rt.jar` does **not** restrict which APIs you can call. A 1.5 method compiles fine and then throws `NoSuchMethodError` on the unit.
 

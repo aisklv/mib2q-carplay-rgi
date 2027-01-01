@@ -8,7 +8,7 @@ help:
 	@echo "  make build          Full rebuild + flat M.I.B. release ZIPs (install/uninstall/logging)"
 	@echo "  make pack           Re-verify & repack release ZIPs without recompiling (--no-build)"
 	@echo "  make hook           Build unified QNX hook + APAC library (build/wireless/)"
-	@echo "  make java           Build Java HMI patches (carplay_hook.jar + carplay_hook_cn.jar)"
+	@echo "  make java           Build Java HMI patches (carplay_hook.jar + _cn + _mu1177)"
 	@echo "  make renderers      Build QNX cluster renderers (maneuver_render + altscreen_render)"
 	@echo "  make wireless       Build full QNX wireless stack + unified hook"
 	@echo "  make test           Run the entire host test suite (scripts/test_all.sh)"

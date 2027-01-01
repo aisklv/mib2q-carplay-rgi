@@ -23,15 +23,12 @@ public final class AltScreenContextRaceTest {
     }
     private static final class Display implements InvocationHandler {
         final List<Integer> writes = new ArrayList<Integer>();
-        final List<Integer> rates = new ArrayList<Integer>();
         final CountDownLatch entered = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         int heldContext = -1;
         int failedContext = -1;
-        int failedRateCall;
         int rateCalls;
         volatile int current;
-        volatile int rate = 30;
 
         public Object invoke(Object proxy, Method method, Object[] args) throws Exception {
             String name = method.getName();
@@ -45,9 +42,7 @@ public final class AltScreenContextRaceTest {
                     check(release.await(3, TimeUnit.SECONDS), "target IPC release timeout");
                 }
             } else if ("setUpdateRate".equals(name)) {
-                if (++rateCalls == failedRateCall) throw new IllegalStateException("injected rate failure");
-                rate = ((Integer) args[1]).intValue();
-                rates.add(Integer.valueOf(rate));
+                rateCalls++;   /* wakes the unused MOST encoder on a Virtual Cockpit */
             } else if ("getCurrentContextID".equals(name)) {
                 return Integer.valueOf(current);
             }
@@ -166,19 +161,16 @@ public final class AltScreenContextRaceTest {
             check(f.display.current == 81, "drift recovery did not select the physical target");
             f.publish(74, false);
             f.awaitState(74, false);
-            check(f.display.current == 74 && f.display.rate == 30, "worker failed stock restoration");
+            check(f.display.current == 74 && f.display.rateCalls == 0, "worker failed stock restoration");
             f.display.expectWrites(72, 81, 74);
         } else if (scenario.endsWith("-error")) {
             int target = "stock-error".equals(scenario) ? 74 : 80;
             Fixture f = new Fixture("bounce-error".equals(scenario) ? -1 : 81, target);
             field("clusterActive").setBoolean(null, true);
-            if ("rate-error".equals(scenario)) f.display.failedRateCall = 1;
-            else f.display.failedContext = "bounce-error".equals(scenario) ? 72 : target;
+            f.display.failedContext = "bounce-error".equals(scenario) ? 72 : target;
             f.apply(target, f.manager);
             f.expectState(-1, false);
-            if (target == 74) check(f.display.rate == 30, "failed stock IPC lost FPS restoration");
             f.display.failedContext = -1;
-            f.display.failedRateCall = 0;
             f.apply(target, f.manager);
             f.expectState(target, target != 74);
         } else if ("direct".equals(scenario)) {
@@ -192,7 +184,6 @@ public final class AltScreenContextRaceTest {
         } else if ("reconnect".equals(scenario)) {
             Fixture f = new Fixture(81, 74);
             f.supersede(74, scenario);
-            check(f.display.rate == 30, "superseded stock switch lost frame-rate restoration");
             f.apply(81, f.manager);
             f.expectState(81, true);
             f.display.expectWrites(74, 72, 81);
@@ -200,7 +191,7 @@ public final class AltScreenContextRaceTest {
             int target = "change".equals(scenario) ? 80 : 81;
             Fixture f = new Fixture("change".equals(scenario) ? 81 : 74, target);
             f.supersede(target, scenario);
-            check(f.display.rates.isEmpty(), "superseded target published an active update rate");
+            check(f.display.rateCalls == 0, "encoder rate written on a Virtual Cockpit");
             if ("peer".equals(scenario)) {
                 Display replacement = new Display();
                 IDisplayManager dm = replacement.manager();

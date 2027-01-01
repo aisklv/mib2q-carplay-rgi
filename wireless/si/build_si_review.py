@@ -25,7 +25,7 @@ def delivery_mode(name):
 def code_sources():
     files=[p for directory in ('wireless/si','wireless/daemon/src','wireless/daemon/probes','wireless/graft',
         'wireless/integration','wireless/receiver_bridge','hook','scripts','common','altscreen_render',
-        'java_patch','java_patch_cn','tools/java')
+        'java_patch','java_patch_cn','java_patch_mu1177','tools/java')
         for p in (ROOT/directory).rglob('*') if p.is_file() and p.suffix in ('.c','.h','.rs','.py','.sh','.map','.java','.patch')
         and not any(part in ('out','__pycache__') for part in p.relative_to(ROOT).parts)]
     files += [ROOT/'wireless/daemon'/n for n in ('Cargo.toml','Cargo.lock','build.rs')]
@@ -107,8 +107,10 @@ def main():
         'hooks/wireless_si_runtime.sh':ROOT/'wireless/integration/wireless_si_runtime.sh',
         'java/carplay_hook.jar':ROOT/'build/carplay_hook.jar',
         'java/carplay_hook_cn.jar':ROOT/'build/carplay_hook_cn.jar',
+        'java/carplay_hook_mu1177.jar':ROOT/'build/carplay_hook_mu1177.jar',
         'evidence/java-us.json':ROOT/'build/carplay_hook-build.json',
         'evidence/java-cn.json':ROOT/'build/carplay_hook_cn-build.json',
+        'evidence/java-mu1177.json':ROOT/'build/carplay_hook_mu1177-build.json',
         'config/wireless_carplay.env.example':ROOT/'wireless/integration/out/wireless_carplay.si_owned.env.example',
         'config/rc.local.review.sh':ROOT/'wireless/integration/out/rc.local.si_owned.offline.sh',
         'evidence/candidate.json':OUT/'qemu-acceptance/build-receipt.json',

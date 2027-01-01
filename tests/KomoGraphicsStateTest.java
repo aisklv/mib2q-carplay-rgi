@@ -11,10 +11,12 @@ import java.lang.reflect.*;
 import java.util.*;
 import sun.misc.Unsafe;
 
-/** FPK must bypass the MOST setters: they hide the stock map after disconnect.
+/** CarPlay must never forge the cluster's own KOMO reports, on FPK or on MOST: a forged
+ * "unavailable" sticks until reboot on MOST and hides the stock map on FPK.
  * Use real MU1316 service objects and install the framework used by BAPBridge.
  */
 public final class KomoGraphicsStateTest {
+    private static int kombiVariant;
     public static final class Service extends ClusterService {
         List<Integer> rates;
         Service() { super(null, null, null, null, null, null); } // Unsafe bypasses HU startup
@@ -40,8 +42,8 @@ public final class KomoGraphicsStateTest {
         IFrameworkAccess fw = (IFrameworkAccess)Proxy.newProxyInstance(
             IFrameworkAccess.class.getClassLoader(), new Class<?>[]{IFrameworkAccess.class},
             (proxy, method, values) -> {
-                // FPK, no actual map surface on this host.
-                if (method.getName().equals("getSysConst")) return ((Integer)values[0]) == 541 ? 2 : 0;
+                // 2 = FPK, 1 = map over MOST; no actual map surface on this host.
+                if (method.getName().equals("getSysConst")) return ((Integer)values[0]) == 541 ? kombiVariant : 0;
                 if (method.getReturnType() == Integer.TYPE) return 0;
                 if (method.getReturnType() == Boolean.TYPE) return false;
                 throw new AssertionError("Unexpected framework dependency: " + method);
@@ -64,15 +66,17 @@ public final class KomoGraphicsStateTest {
         BAPBridge bridge = new BAPBridge(); set(bridge, "csRef", service);
         Method force = BAPBridge.class.getDeclaredMethod("forceGfxAvailable", Boolean.TYPE);
         force.setAccessible(true);
+        for (int variant : new int[]{2, 1})
         for (boolean fallback : new boolean[]{false, true}) {
+            kombiVariant = variant;
             set(bridge, "komoService", fallback ? null : komo);
             for (boolean active : new boolean[]{true, true, false, false, true, false}) {
                 service.rates.clear(); force.invoke(bridge, active);
-                check(field(view, "dataRate").getInt(view) == 0, "FPK dataRate mutated");
-                check(!field(view, "gfxAvailable").getBoolean(view), "FPK gfxAvailable mutated");
-                check(service.rates.isEmpty(), "FPK received MOST pacing updates");
+                check(field(view, "dataRate").getInt(view) == 0, "dataRate forged, variant " + variant);
+                check(!field(view, "gfxAvailable").getBoolean(view), "gfxAvailable forged, variant " + variant);
+                check(service.rates.isEmpty(), "pacing update forged, variant " + variant);
             }
         }
-        System.out.println("KomoGraphicsStateTest: FPK leaves stock graphics state untouched, repeat/fallback PASS");
+        System.out.println("KomoGraphicsStateTest: FPK and MOST leave stock graphics state untouched, repeat/fallback PASS");
     }
 }

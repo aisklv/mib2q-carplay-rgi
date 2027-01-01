@@ -4,9 +4,10 @@
 #
 #   ./scripts/build_java.sh
 #
-# Input:  java_patch/ (+ java_patch_cn/*.patch for the CN variant)
+# Input:  java_patch/ (+ java_patch_cn/*.patch for CN, + java_patch_mu1177/*.patch on top for MU1177)
 # Output: build/carplay_hook.jar     US/EU (MU1316 P5087, MU1329 P5092: identical stock classes)
 #         build/carplay_hook_cn.jar  CN    (MU1003 K1004, MU1301 P1301, MU1404 P1404)
+#         build/carplay_hook_mu1177.jar  older EU (MU1177 P4212): the CN stock delta plus its own
 #
 # The jar replaces whole stock classes, and six of them differ on CN (other superclass,
 # constructors, DSI resource API).  The CN variant is java_patch/ with the CN stock delta
@@ -48,9 +49,9 @@ mkdir -p "$WORK/transport-tools"
     "$PROJECT_DIR/tools/java/PresetPatch.java" \
     "$PROJECT_DIR/tools/java/SDSCombiPatch.java"
 
-# build_variant <name> <stock jar> <output jar> [patch dir]
+# build_variant <name> <stock jar> <output jar> [patch dir ...]   (dirs apply in order)
 build_variant() {
-VARIANT=$1; STOCK_JAR=$2; OUTPUT_JAR=$3; PATCH_DIR=${4:-}
+VARIANT=$1; STOCK_JAR=$2; OUTPUT_JAR=$3; shift 3
 [ -f "$STOCK_JAR" ] || { echo "ERROR: $STOCK_JAR not found"; exit 1; }
 echo "--- $VARIANT: against $(basename "$STOCK_JAR")"
 SRC_DIR="$WORK/$VARIANT-src"
@@ -61,12 +62,12 @@ if git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 else
     cp -R "$PROJECT_DIR/java_patch/." "$SRC_DIR/"
 fi
-if [ -n "$PATCH_DIR" ]; then
+for PATCH_DIR in "$@"; do
     for p in "$PATCH_DIR"/*.patch; do
         patch -p1 -F0 -s -d "$SRC_DIR" < "$p" ||
             { echo "ERROR: $p no longer applies to java_patch/ - update it (java_patch_cn/README.md)"; exit 1; }
     done
-fi
+done
 CLASSPATH="$STOCK_JAR:$OSGI_CP"
 SOURCES_LIST="$WORK/$VARIANT-sources"
 find "$SRC_DIR" -name '*.java' -type f > "$SOURCES_LIST"
@@ -130,7 +131,7 @@ receipt = {
     "built_at": built_at,
     "commit": subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip(),
     "source_dirty": bool(subprocess.check_output([
-        "git", "-C", root, "status", "--porcelain", "--", "java_patch", "java_patch_cn", "java_resources",
+        "git", "-C", root, "status", "--porcelain", "--", "java_patch", "java_patch_cn", "java_patch_mu1177", "java_resources",
         "scripts/build_java.sh", "tools/java/TransportDevicePatch.java",
         "tools/java/TouchpadWidgetPatch.java", "tools/java/AudioLatencyPatch.java",
         "tools/java/ThreeDModePatch.java", "tools/java/PresetPatch.java",
@@ -149,3 +150,5 @@ PY
 
 build_variant us "$PROJECT_DIR/java_stock/US_MU1316_lsd.jar" "$BUILD_DIR/carplay_hook.jar"
 build_variant cn "$PROJECT_DIR/java_stock/CN_MU1003_lsd.jar" "$BUILD_DIR/carplay_hook_cn.jar" "$PROJECT_DIR/java_patch_cn"
+build_variant mu1177 "$PROJECT_DIR/java_stock/EU_MU1177_lsd.jar" "$BUILD_DIR/carplay_hook_mu1177.jar" \
+    "$PROJECT_DIR/java_patch_cn" "$PROJECT_DIR/java_patch_mu1177"

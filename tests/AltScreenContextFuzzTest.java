@@ -82,9 +82,7 @@ public final class AltScreenContextFuzzTest {
                 if (failing) fail();
                 if (context == target) acknowledged = true;
             } else if ("setUpdateRate".equals(name)) {
-                int next = ((Integer) args[1]).intValue();
-                if ((fault == 3 && next == 30) || (fault == 4 && next == 0)) fail();
-                rate = next;
+                throw new AssertionError("encoder rate written on a Virtual Cockpit");
             } else if ("getCurrentContextID".equals(name)) return Integer.valueOf(current);
             return null;
         }
@@ -118,8 +116,6 @@ public final class AltScreenContextFuzzTest {
             boolean confirmed = display.acknowledged && !display.failed && !retired;
             check(CURRENT.getInt(null) == (confirmed ? target : -1), "unconfirmed target cached: " + display.writes);
             check(ACTIVE.getBoolean(null) == (confirmed && target != 74), "unconfirmed cluster activity");
-            if (target == 74 && fault != 3 && fault != 4)
-                check(display.rate == 30, "stock restoration left terminal without its frame rate");
             if ((initial == 80 || initial == 81) && target != 74)
                 check(!display.writes.contains(Integer.valueOf(72)), "healthy 80/81 switch bounced through stock");
         }
@@ -132,7 +128,8 @@ public final class AltScreenContextFuzzTest {
         }
         apply(module, desired, recovery.manager);
         check(CURRENT.getInt(null) == desired && ACTIVE.getBoolean(null) == (desired != 74), "recovery did not converge");
-        check(recovery.current == desired && recovery.rate == 30, "recovery failed physical context/FPS");
+        check(recovery.current == desired,
+            "recovery failed physical context");
     }
     private static void lifecycle(Random random, int iterations) throws Exception {
         boolean route = false, hold = false, visible = false;
@@ -168,18 +165,19 @@ public final class AltScreenContextFuzzTest {
         long seed = Long.decode(args[0]).longValue();
         int iterations = Integer.parseInt(args[1]);
         Random random = new Random(seed);
+        /* Virtual Cockpit worker; MOST never uses applySwitch (MostClusterMapTest). */
         int[] starts = {-1, 74, 80, 81}, targets = {74, 80, 81};
         long cases = 0;
         try {
             // Exhaust all callback-stage/event/fault combinations before randomized cases.
             for (int initial : starts) for (int target : targets)
                 for (int stage = 1; stage <= 2; stage++) for (int event = 0; event <= 4; event++)
-                    for (int fault = 0; fault <= 4; fault++) for (int after = 0; after < 2; after++) {
+                    for (int fault = 0; fault <= 2; fault++) for (int after = 0; after < 2; after++) {
                         switchCase(initial, target, stage, event, fault, after == 1, true); cases++;
                     }
             for (int i = 0; i < iterations; i++) {
                 switchCase(starts[random.nextInt(starts.length)], targets[random.nextInt(targets.length)],
-                    1 + random.nextInt(2), random.nextInt(5), random.nextInt(5), random.nextBoolean(), random.nextBoolean());
+                    1 + random.nextInt(2), random.nextInt(5), random.nextInt(3), random.nextBoolean(), random.nextBoolean());
                 cases++;
             }
             lifecycle(random, iterations);
